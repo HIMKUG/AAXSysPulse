@@ -13,13 +13,52 @@ use crate::proc_mem::MemSampler;
 use crate::proc_net::NetSampler;
 use crate::gpu_vendor;
 use crate::power_system::SystemPower;
-use aaxsyspulse_core::composite::{Meter, MeterConfig};
+use aaxsyspulse_core::composite::sustained_load;
 use aaxsyspulse_core::sampler::{Backoff, SampleOutcome, Sampler, SamplerDiag, SamplerId};
-use aaxsyspulse_core::scheduler::SamplePlan;
+use aaxsyspulse_core::scheduler::{EnabledMask, SamplePlan, Source};
 use aaxsyspulse_core::snapshot::{Metric, Snapshot};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SamplingConfig {
+    pub interval_ms: u32,
+    pub auto: bool,
+    pub enabled: EnabledMask,
+    pub power_interval_ms: u32,
+    pub net_low_freq: bool,
+    pub exclude_virtual: bool,
+    pub gpu_primary_only: bool,
+    pub gpu_3d_only: bool,
+    pub show_gpu: bool,
+    pub util: bool,
+}
+
+impl From<&aaxsyspulse_core::config::Config> for SamplingConfig {
+    fn from(cfg: &aaxsyspulse_core::config::Config) -> Self {
+        Self {
+            interval_ms: cfg.interval_ms,
+            auto: cfg.refresh_auto,
+            enabled: [
+                cfg.show_cpu || cfg.show_util,
+                cfg.show_mem || cfg.show_util,
+                cfg.show_gpu || cfg.show_util,
+                cfg.show_net,
+                cfg.power_enabled && cfg.power_query,
+                cfg.show_disk_read || cfg.show_disk_write,
+            ],
+            power_interval_ms: cfg.power_interval_ms,
+            net_low_freq: cfg.net_low_freq,
+            exclude_virtual: cfg.exclude_virtual_nic,
+            gpu_primary_only: cfg.gpu_primary_only,
+            gpu_3d_only: cfg.gpu_3d_only,
+            show_gpu: cfg.show_gpu,
+            util: cfg.show_util,
+        }
+    }
+}
 
 /// Composite sampler that drives all metric collectors.
 pub struct SystemSampler {
+
     cpu: CpuSampler,
     mem: MemSampler,
     gpu: GpuSampler,
@@ -27,11 +66,8 @@ pub struct SystemSampler {
     /// 整机功耗（用户拍板公式：CPU实测+GPU实测+内存+主板+硬盘）。
     syspower: SystemPower,
 
-    /// 综合占用（Util）的时间维度计：非对称 EMA + 卡顿指数。
-    /// 状态归采样线程所有（单线程所有权，无锁）。
-    util_meter: Meter,
-    /// 上次 Util 更新的时间戳（毫秒）；None = 尚未更新过（首帧 dt 视为非法 → 全信读数）。
-    last_util_ms: Option<u64>,
+    memory_valid: bool,
+    gpu_average_valid: bool,
 
     /// Diagnostic ring buffer (64 entries, no heap, survives crashes).
     pub diag: SamplerDiag,
@@ -44,15 +80,12 @@ pub struct SystemSampler {
     /// Sequence number for the next snapshot.
     seq: u64,
 
-    /// Net 上次采样时间（低频档分频用，v3 性能档）。
-    last_net_ms: u64,
 
     /// Disk I/O 采样器（按需创建，用户开启磁盘监控时才实例化）。
     disk: Option<crate::proc_disk::DiskState>,
 }
 
-/// Net 低频档采样间隔（ms）：速率按真实 Δt 计算，拉长间隔只影响粒度不失真。
-const NET_LOW_FREQ_MS: u64 = 2000;
+
 
 impl SystemSampler {
     /// `exclude_virtual` controls whether loopback/Hyper-V/WSL2 nics are counted.
@@ -61,39 +94,30 @@ impl SystemSampler {
     /// 采样器只按 `plan.power` 执行。
     pub fn new(exclude_virtual: bool) -> Self {
         Self {
+
             cpu: CpuSampler::new(),
             mem: MemSampler::new(),
             gpu: GpuSampler::new(),
             net: NetSampler::new(exclude_virtual),
             syspower: SystemPower::new(),
-            util_meter: Meter::new(MeterConfig::default()),
-            last_util_ms: None,
+            memory_valid: false,
+            gpu_average_valid: false,
             diag: SamplerDiag::new(),
             backoff: [Backoff::default(); SamplerId::ALL.len()],
             seq: 0,
-            last_net_ms: 0,
+
             disk: None,
         }
     }
 
-    /// 复位 Util 的时间维度计（审查项 2.2.5 / P1-16）。
-    ///
-    /// 只在"影响数值的设置发生变化、采样线程被强制提交一次"时调用：
-    /// `MeterConfig::tau_down = 3.0` 秒意味着切布局/切字号后，Util 仍会带着
-    /// 切换前约 3 s 的拖尾（观感 = 新尺寸下显示旧平滑值）。`last_util_ms` 一并
-    /// 置 `None` ⇒ 下一帧 `dt = 0` 被计为非法窗口 ⇒ 直接全信本次读数（与首帧同语义）。
-    /// 尖峰计数清零是有意的一部分：改设置等于重新开始观测。
-    pub fn reset_util_smoothing(&mut self) {
-        self.util_meter.reset();
-        self.last_util_ms = None;
-    }
+
 
     /// 监控项启停转换钩子（v3「关闭即完全停止」的执行端）。
     ///
     /// 禁用 → 释放该源的后端资源（句柄/内核服务/厂商库/拓扑缓存）；
     /// 启用 → 重置采样基线，避免跨大间隔的陈旧 delta 造成数值毛刺。
     /// 由采样线程在检测到 `schedule_cfg()` 掩码变化时调用（单线程所有权，无锁）。
-    pub fn on_schedule_change(&mut self, prev: &[bool; 5], cur: &[bool; 5]) {
+    pub fn on_schedule_change(&mut self, prev: &EnabledMask, cur: &EnabledMask) {
         // Power 行关：关闭 MSR 设备句柄并停止内核驱动服务（真正的服务级停止）。
         // 重开本会话不热恢复（teardown 一次性）→ 采样返回 None → 行显示 `--`；
         // 设置页在关闭瞬间已弹原生提示框告知「重启应用恢复」。
@@ -144,14 +168,19 @@ impl SystemSampler {
     ///
     /// `util_enabled` = 综合占用行开关（`show_util`）。开启时每周期用快照里的
     /// CPU/内存/GPU 占用率算排队论闭式解（缺源重归一化）并经非对称 EMA 平滑。
+    pub fn reset_network(&mut self, exclude_virtual: bool) {
+        self.net = NetSampler::new(exclude_virtual);
+        self.backoff[SamplerId::Net as usize].reset();
+    }
+
+
+
     pub fn sample(
         &mut self,
         plan: &SamplePlan,
         prev: Option<&Snapshot>,
         now_ms: u64,
-        power_enabled: bool,
-        util_enabled: bool,
-        disk_enabled: bool,
+        settings: &SamplingConfig,
     ) -> Snapshot {
         // 从上一份快照出发：未到期源直接保留旧值，失败源也不再丢数据。
         let mut snap = prev.cloned().unwrap_or_else(|| Snapshot::placeholder(now_ms));
@@ -165,6 +194,9 @@ impl SystemSampler {
         } else if plan.cpu {
             let t = crate::perf::begin();
             let cpu_out = self.cpu.sample(prev, now_ms, &mut snap);
+            if cpu_out.is_failure() {
+                snap.cpu = Metric::Unavailable;
+            }
             crate::perf::note_section("sample_cpu", t);
             self.push_diag(SamplerId::Cpu, cpu_out, 0, now_ms);
         } else {
@@ -177,81 +209,75 @@ impl SystemSampler {
         } else if plan.mem {
             let t = crate::perf::begin();
             let mem_out = self.mem.sample(prev, now_ms, &mut snap);
+            self.memory_valid = matches!(mem_out, SampleOutcome::Ok);
             crate::perf::note_section("sample_mem", t);
             self.push_diag(SamplerId::Memory, mem_out, 0, now_ms);
         } else {
             self.push_diag(SamplerId::Memory, SampleOutcome::Skipped, 0, now_ms);
         }
 
-        // GPU：厂商模块优先（NVML/ADL/IGCL，用户拍板），成功时直接用，跳过 D3DKMT（省约 74ms）。
-        // vendor 失败则 D3DKMT 补充（首次或恢复时用一次，后续由 vendor 缓存覆盖）。
-        //
-        // ⚠️ 采样门 = GPU 行 ∨ 功耗行（用户拍板：功耗开着就要拿到完整数据）。
-        // 整机功耗 = CPU实测 + GPU实测 + …，所以「GPU 行关」只代表**不显示占用率**，
-        // 不能连显卡瓦数一起停掉——那样整机功耗会静默漏掉整个显卡项。
-        // GPU 行关闭时：照常跑厂商采样取瓦数，但不回写 snap.gpu、不跑 D3DKMT 兜底。
-        if plan.gpu || plan.power {
-            let t = crate::perf::begin();
-            let (v_util, v_watts) = gpu_vendor::sample();
-            // 瓦数无条件发布：功耗行（plan.power）依赖它
-            self.syspower.set_gpu_watts(v_watts);
-            if plan.gpu {
-                // vendor 有值：写入快照并缓存，短路 D3DKMT 调用
-                if let Some(u) = v_util {
-                    // 审查 088：先滤非有限值再进缓存 —— NaN 的位型恰是
-                    // cached_util() 的哨兵值，非有限值不得进入共享缓存；
-                    // NaN 防护：clamp 对 NaN 返回 NaN（渲染成 "NaN%"）。
-                    if u.is_finite() {
-                        gpu_vendor::set_cached_util(u);
-                        snap.gpu = Metric::Value(u.clamp(0.0, 100.0));
-                    } else {
-                        snap.gpu = Metric::Unavailable;
-                    }
-                    crate::perf::note_section("sample_gpu", t);
-                    self.push_diag(SamplerId::Gpu, SampleOutcome::Ok, 0, now_ms);
-                } else {
-                    // vendor 不可用：先跑 D3DKMT；仅当 D3DKMT 也无值时才回退缓存
-                    // （审查 593：缓存是上一轮旧值且 vendor 失败时不失效，
-                    // 直接覆盖会把 GPU 利用率冻结在旧值上）。
-                    let gpu_out = self.gpu.sample(prev, now_ms, &mut snap);
-                    crate::perf::note_section("sample_gpu", t);
-                    if !matches!(snap.gpu, Metric::Value(_)) {
-                        if let Some(u) = gpu_vendor::cached_util() {
-                            snap.gpu = if u.is_finite() {
-                                Metric::Value(u.clamp(0.0, 100.0))
-                            } else {
-                                Metric::Unavailable
-                            };
-                        }
-                    }
-                    self.push_diag(SamplerId::Gpu, gpu_out, 0, now_ms);
-                }
-            } else {
-                // 功耗行专供：只要瓦数，不要占用率（也不付 D3DKMT 那 74ms）
-                crate::perf::note_section("sample_gpu", t);
-                self.push_diag(SamplerId::Gpu, SampleOutcome::Skipped, 0, now_ms);
-            }
-        } else {
-            self.push_diag(SamplerId::Gpu, SampleOutcome::Skipped, 0, now_ms);
-        }
-
-        // Network：低频档（v3 性能档，默认开）独立 2s 分频；
+        // Network rates use the counter delta and the elapsed interval.
         // 速率 = Δbytes/Δms（真实间隔），拉长间隔只降粒度不失真。
         // 内部已改为「拓扑缓存 + GetIfEntry2 增量查询」，每周期仅查缓存的活跃 NIC
         // （本机实测 5 个，含 Hyper-V 虚拟交换机，<0.5ms），仅首次/全部掉线/60s 兜底间隔
         // 才跑一次 GetIfTable2（~28ms）（审查 067：原注释误写 10s）。
-        let net_due = !crate::window::schedule_net_low()
-            || now_ms.saturating_sub(self.last_net_ms) >= NET_LOW_FREQ_MS;
-        if plan.net && net_due && self.backoff[SamplerId::Net as usize].is_backing_off(now_ms) {
+
+        if plan.net && self.backoff[SamplerId::Net as usize].is_backing_off(now_ms) {
             self.push_diag(SamplerId::Net, SampleOutcome::Skipped, 0, now_ms);
-        } else if plan.net && net_due {
-            self.last_net_ms = now_ms;
+        } else if plan.net {
+
             let t = crate::perf::begin();
             let net_out = self.net.sample(prev, now_ms, &mut snap);
             crate::perf::note_section("sample_net", t);
             self.push_diag(SamplerId::Net, net_out, 0, now_ms);
         } else {
             self.push_diag(SamplerId::Net, SampleOutcome::Skipped, 0, now_ms);
+        }
+
+        // Disk I/O（PDH）：由调度器控制区间。用户开启磁盘监控后（通过 metric_order 包含 DiskRead/DiskWrite）
+        // 才创建 DiskState 并采样。关闭时销毁 PDH 查询（None）。
+        if plan.disk {
+            if self.disk.is_none() {
+                self.disk = Some(crate::proc_disk::DiskState::new());
+            }
+            if let Some(ref mut d) = self.disk {
+                let (read, write) = d.sample(now_ms);
+                // 审查 087：分侧保留 Metric —— 单侧读不到显示 `--`，
+                // 不再把"读不到"伪装成 0 B/s（ready 仍表示任一侧有值）。
+                snap.disk.ready = read.value().is_some() || write.value().is_some();
+                snap.disk.read_bps = read;
+                snap.disk.write_bps = write;
+            }
+        } else if !settings.enabled[Source::Disk.idx()] {
+            // 磁盘监控关闭：销毁 PDH 查询，下次开启时重建。
+            self.disk = None;
+            snap.disk = Default::default();
+        }
+
+        let power_due = plan.power && !self.backoff[SamplerId::Power as usize].is_backing_off(now_ms);
+        let mut vendor = None;
+        if plan.gpu && !self.backoff[SamplerId::Gpu as usize].is_backing_off(now_ms) {
+            let start = crate::perf::begin();
+            // D3DKMT counts execution time over the interval. A vendor
+            // snapshot can still drive the GPU row if counters are unavailable.
+            let mut outcome = self.gpu.sample(prev, now_ms, &mut snap);
+            self.gpu_average_valid = snap.gpu.value().is_some();
+            if settings.show_gpu && (outcome.is_failure() || !self.gpu.supports_counters()) {
+                let (util, _) = *vendor.get_or_insert_with(gpu_vendor::sample);
+                if let Some(util) = util.filter(|value| value.is_finite()) {
+                    snap.gpu = Metric::Value(util.clamp(0.0, 100.0));
+                    outcome = SampleOutcome::Ok;
+                }
+            }
+            crate::perf::note_section("sample_gpu", start);
+            self.push_diag(SamplerId::Gpu, outcome, 0, now_ms);
+        } else if plan.gpu {
+            snap.gpu = Metric::Unavailable;
+            self.gpu_average_valid = false;
+        }
+        if power_due {
+            let (_, watts) = vendor.unwrap_or_else(gpu_vendor::sample);
+            self.syspower.set_gpu_watts(watts);
         }
 
         // Power：整机功耗（用户拍板公式），分频由调度器 `Source::Power` 驱动；
@@ -265,9 +291,9 @@ impl SystemSampler {
             // 这里最多阻塞 min(功耗间隔, 3s)。取 3s 上限的理由：正常 RAPL 读取是
             // 微秒级，只有首轮惰性开服务（SCM + StartService + CreateFile）会慢，
             // 3s 足够；超过 3s 的读取本身已经没有意义（下一帧就要来了）。
-            let power_interval_ms = crate::window::schedule_cfg().3.max(1000);
+            let power_interval_ms = settings.power_interval_ms.max(1000);
             let timeout_ms = power_interval_ms.min(3000) as u64;
-            match self.syspower.sample(now_ms, timeout_ms) {
+            match self.syspower.sample(now_ms, u64::from(settings.power_interval_ms), timeout_ms) {
                 Some(w) => {
                     snap.power = Metric::Value(w);
                     self.push_diag(SamplerId::Power, SampleOutcome::Ok, 0, now_ms);
@@ -283,68 +309,25 @@ impl SystemSampler {
             crate::perf::note_section("sample_power", t);
             // 审查 590/594：CPU 实测功率的跨线程发布链（store_cpu_watts 等）
             // 全仓零读取方，已删除；失败帧也不再对外发布任何陈旧读数。
-        } else if !power_enabled {
+        } else if !settings.enabled[SamplerId::Power as usize] {
             // 查询被禁用（行开关关 / 性能页 power_query 关 / teardown 后重开）：
             // 显式置 Unavailable，覆盖 prev 带来的旧值 → 功耗行显示 `--` 而非冻结的旧瓦数。
             snap.power = Metric::Unavailable;
         }
 
-        // Disk I/O（PDH）：读写速率，1Hz 采样。用户开启磁盘监控后（通过 metric_order 包含 DiskRead/DiskWrite）
-        // 才创建 DiskState 并采样。关闭时销毁 PDH 查询（None）。
-        if disk_enabled {
-            if self.disk.is_none() {
-                self.disk = Some(crate::proc_disk::DiskState::new());
-            }
-            if let Some(ref mut d) = self.disk {
-                let (read, write) = d.sample(now_ms);
-                // 审查 087：分侧保留 Metric —— 单侧读不到显示 `--`，
-                // 不再把"读不到"伪装成 0 B/s（ready 仍表示任一侧有值）。
-                snap.disk.ready = read.value().is_some() || write.value().is_some();
-                snap.disk.read_bps = read;
-                snap.disk.write_bps = write;
-            }
+        let score = if settings.util {
+            sustained_load([
+                snap.cpu.value(),
+                self.memory_valid.then_some(snap.memory.load_pct),
+                if self.gpu_average_valid { snap.gpu.value() } else { None },
+            ])
         } else {
-            // 磁盘监控关闭：销毁 PDH 查询，下次开启时重建。
-            self.disk = None;
-            if let Some(prev) = prev {
-                snap.disk = prev.disk;
-            }
-        }
-
-        // Util：综合占用（用户拍板：闭式解 + 非对称 EMA，等权，缺源重归一化）。
-        //
-        // 数据源保障在 publish 侧完成（show_util OR 进 cpu/mem/gpu 采样位），
-        // 这里只管算：显示行关 ≠ 数据源停 —— Util 行开着时 CPU/内存/GPU
-        // 始终有新数据进快照，即使它们各自的行是隐藏的。
-        if util_enabled {
-            let dt_ms = self.last_util_ms.map(|t| now_ms.saturating_sub(t));
-            self.last_util_ms = Some(now_ms);
-            let cpu = snap.cpu.value().map(|v| f64::from(v) / 100.0);
-            // 内存没有 Metric 包装（load_pct 恒有定义），视为始终可用；
-            // 首帧未采样时为 prev 携带的 0，随后即被真实读数覆盖。
-            let mem = Some(f64::from(snap.memory.load_pct) / 100.0);
-            let gpu = snap.gpu.value().map(|v| f64::from(v) / 100.0);
-            match aaxsyspulse_core::composite::aggregate3([cpu, mem, gpu]) {
-                Some((score, degraded)) => {
-                    let dt_secs = dt_ms.map(|d| d as f64 / 1000.0).unwrap_or(0.0);
-                    let m = self.util_meter.update(score, dt_secs);
-                    snap.util = Metric::Value(m.smooth_milli as f32 / 10.0);
-                    snap.util_partial = degraded;
-                    if crate::probe::enabled() {
-                        crate::probe::log(&format!(
-                            "util in cpu={cpu:?} mem={mem:?} gpu={gpu:?} score={score:.3} instant={} smooth={} dt={dt_ms:?}",
-                            m.instant_milli, m.smooth_milli
-                        ));
-                    }
-                }
-                None => {
-                    // 三源全缺（理论上仅硬件级故障）：行显示红色 --。
-                    snap.util = Metric::Unavailable;
-                    snap.util_partial = false;
-                }
-            }
+            None
+        };
+        if let Some((pct, partial)) = score {
+            snap.util = Metric::Value(pct);
+            snap.util_partial = partial;
         } else {
-            // 行关：显式置 Unavailable，覆盖 prev 带来的旧值（与功耗行同策略）。
             snap.util = Metric::Unavailable;
             snap.util_partial = false;
         }
@@ -359,6 +342,7 @@ impl SystemSampler {
         // （未到期 / 被退避门挡下）也清零 → 退避永远被自己重置，失败源每轮重试，
         // Backoff 形同虚设（2026-09-15 审计）。
         let idx = id as usize;
+
         if outcome.is_failure() {
             // 传 now_ms：退避门据此刻画「下次允许尝试的时刻」，到点即放行。
             self.backoff[idx].next_delay_ms(now_ms);
@@ -395,7 +379,13 @@ impl SystemSampler {
 
 impl SystemSampler {
     /// Resets all per-sampler backoff state (called after system resume).
-    pub fn reset_backoff(&mut self) {
+    pub fn reset_after_gap(&mut self) {
+        self.cpu.reset_baseline();
+        self.net.reset_baselines();
+        self.gpu.reset_baseline();
+        self.disk = None;
+        self.memory_valid = false;
+        self.gpu_average_valid = false;
         for b in &mut self.backoff {
             b.reset();
         }
@@ -419,11 +409,11 @@ mod util_probe {
     #[ignore]
     fn util_live_probe() {
         let mut s = SystemSampler::new(true);
-        let plan = SamplePlan { cpu: true, mem: true, gpu: true, net: false, power: false };
+        let plan = SamplePlan { cpu: true, mem: true, gpu: true, ..SamplePlan::default() };
         let mut prev = Snapshot::placeholder(0);
         let mut t: u64 = 1_000;
         for i in 0..6 {
-            let snap = s.sample(&plan, Some(&prev), t, false, true, false);
+            let snap = s.sample(&plan, Some(&prev), t, &super::SamplingConfig::from(&aaxsyspulse_core::config::Config { show_util: true, ..Default::default() }));
             println!(
                 "i={i} cpu={:?} mem={} gpu={:?} -> util={:?} partial={}",
                 snap.cpu, snap.memory.load_pct, snap.gpu, snap.util, snap.util_partial

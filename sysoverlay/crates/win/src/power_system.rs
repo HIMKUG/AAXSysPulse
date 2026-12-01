@@ -79,8 +79,8 @@ impl SystemPower {
     ///
     /// `timeout_ms` 是本轮允许等待的最长时间（审查项 2.2.3 / P1-15）：MSR 读取
     /// 跑在专用线程上，超时只让功耗行掉成 `--`，不再拖停整条采样线程。
-    pub fn sample(&mut self, now_ms: u64, timeout_ms: u64) -> Option<f32> {
-        let frame = self.msr.sample(now_ms, timeout_ms)?;
+    pub fn sample(&mut self, now_ms: u64, interval_ms: u64, timeout_ms: u64) -> Option<f32> {
+        let frame = self.msr.sample(now_ms, interval_ms, timeout_ms)?;
         let cpu = frame.watts?;
         self.last_cpu_w = Some(cpu);
         // 每帧重新评估内存估算（撤掉「一次性锁存」）：

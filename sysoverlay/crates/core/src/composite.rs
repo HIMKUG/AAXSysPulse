@@ -169,6 +169,22 @@ pub fn aggregate3(rho: [Option<f64>; 3]) -> Option<(f64, bool)> {
     Some((aggregate(&r, &w), degraded))
 }
 
+/// RMS of interval-average CPU/GPU utilization and current memory pressure.
+/// Equal loads reproduce the same percentage. Missing sources reduce coverage.
+pub fn sustained_load(loads_pct: [Option<f32>; 3]) -> Option<(f32, bool)> {
+    let mut sum_squares = 0.0;
+    let mut observed = 0;
+    for pct in loads_pct.into_iter().flatten().filter(|pct| pct.is_finite()) {
+        let pct = pct.clamp(0.0, 100.0);
+        sum_squares += pct * pct;
+        observed += 1;
+    }
+    if observed == 0 {
+        return None;
+    }
+    Some(((sum_squares / observed as f32).sqrt(), observed < loads_pct.len()))
+}
+
 /// 转成千分制整数（0..=1000），避免浮点格式化带来的显示抖动与跨平台差异。
 ///
 /// 用否定式拦 NaN；`as u32` 在此区间内是安全截断（Rust 浮点→整型转换是饱和的）。
@@ -421,6 +437,22 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sustained_load_keeps_equal_levels_and_marks_missing_sources() {
+        assert_eq!(sustained_load([Some(45.0); 3]), Some((45.0, false)));
+        assert_eq!(sustained_load([Some(45.0), None, Some(f32::NAN)]), Some((45.0, true)));
+        assert_eq!(sustained_load([None; 3]), None);
+    }
+
+    #[test]
+    fn sustained_load_reflects_the_window_average() {
+        // Two full-load seconds inside an otherwise idle eight-second CPU window.
+        let cpu_average = 100.0 * 2.0 / 8.0;
+        let (score, partial) = sustained_load([Some(cpu_average), Some(25.0), Some(0.0)]).unwrap();
+        assert!(!partial);
+        assert!((score - 20.41).abs() < 0.01);
+    }
 
     fn w3() -> Weights3 {
         Weights3::new(W_UNIVERSAL).unwrap()

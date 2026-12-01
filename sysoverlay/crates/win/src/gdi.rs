@@ -41,6 +41,7 @@
 //!    强制整窗（防陈旧帧）。这些是正确性要求，不是性能选择。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicU32, Ordering as AtomicOrdering};
+use std::cell::{Cell, RefCell};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -338,6 +339,7 @@ static FORCE_FULL_REFRESH: AtomicBool = AtomicBool::new(false);
 /// 设置面板调用：下一次 render 强制整窗刷新。
 pub fn force_full_refresh() {
     FORCE_FULL_REFRESH.store(true, AtomicOrdering::Relaxed);
+    invalidate_frame_hash();
 }
 
 /// 消费强制整窗标志（render 每帧调用；true 则本帧整窗重绘）。
@@ -346,10 +348,10 @@ fn take_force_full() -> bool {
 }
 
 /// 渲染请求纪元：每次 [`request_render`] 自增；render 真正处理到帧时记录
-/// 已消费值（[`HANDLED_EPOCH`]）。render 顶部的快速跳过路径据此区分
+/// The worker acknowledges the request epoch of the snapshot it actually read.
 /// 「确有新请求」与「秒对齐时钟的例行唤醒」——后者若无事可做直接返回。
 static RENDER_EPOCH: AtomicU64 = AtomicU64::new(0);
-static HANDLED_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 /// 渲染看门狗：请求纪元首次领先受理纪元的时刻（0 = 无积压）。
 static WATCHDOG_PENDING_MS: AtomicU64 = AtomicU64::new(0);
 /// 停摆 >10s 的日志只打一次（直到恢复）。
@@ -360,18 +362,35 @@ static WATCHDOG_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// 语义：**0 = 无在途帧**（空闲/健康）；非 0 = 有帧在途。
 /// 只由当前渲染线程写入；`respawn` 后旧线程（仍卡在原生调用里）若回写，
 /// 会被 `render_frame_end` 用世代号拦下（见下）。
-static FRAME_START_MS: AtomicU64 = AtomicU64::new(0);
-/// 当前「活跃渲染线程」的世代号，由 [`crate::render_thread::start`] 自增。
-/// 旧线程的 gen 落后于它 → 其心跳被视为过期、丢弃。
-static RENDER_GEN: AtomicU64 = AtomicU64::new(0);
-/// 已为「本次停摆」触发过 respawn（幂等闸门）：避免一次卡死被每个采样 tick
-/// 重复 respawn 出多个线程。帧恢复完成后清零。
-static WEDGE_RESPAWNED: AtomicBool = AtomicBool::new(false);
-/// 本进程累计 respawn 次数（硬上限闸门）。
-///
-/// 每次 respawn 都会**遗留**一个可能永久卡在原生调用里的旧线程（Windows 无法取消
-/// 这类阻塞）——`WEDGE_RESPAWNED` 只在"一次停摆"内幂等，帧恢复后 `clear_wedge_gate`
-/// 会复位它，于是"卡死→恢复→再卡死"可以无限循环、线程无限累积。这里加会话级硬上限。
+#[derive(Clone, Copy)]
+struct FrameProgress {
+    generation: u64,
+    started_at: u64,
+    in_d2d: bool,
+    handled_epoch: u64,
+}
+
+static FRAME: Mutex<FrameProgress> = Mutex::new(FrameProgress {
+    generation: 0,
+    started_at: 0,
+    in_d2d: false,
+    handled_epoch: 0,
+});
+
+fn frame_progress() -> FrameProgress {
+    *FRAME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn set_d2d_phase(active: bool) {
+    let generation = WORKER_GENERATION.get();
+    let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    if frame.generation == generation {
+        frame.in_d2d = active;
+    }
+}
+
+/// Bound the number of replacements when old workers are stuck in native code.
+
 static RESPAWN_COUNT: AtomicU32 = AtomicU32::new(0);
 /// 会话级 respawn 硬上限（2.2.9）。
 ///
@@ -408,56 +427,46 @@ static RESPAWN_GAVE_UP: AtomicBool = AtomicBool::new(false);
 /// 软停摆日志只打一次（直到帧恢复清零）。
 static WATCHDOG_WEDGED: AtomicBool = AtomicBool::new(false);
 
-/// 开启新一代渲染线程：由 [`crate::render_thread::start`] 调用。
-/// 让旧线程的迟到心跳失效（世代 +1），并把「在途帧」清空——新线程从
-/// **无在途帧**的干净状态起步（否则旧线程遗留的 FRAME_START_MS 会让看门狗
-/// 误以为新线程一直卡着，从而误禁 D2D）。
-///
-/// 幂等闸门保留：一次停摆只 respawn 一次；新线程若又卡死，其**自己**会在
-/// 5s 后写入新的 FRAME_START_MS，看门狗据此走 D2D 回退分支。
 pub fn begin_render_generation() -> u64 {
-    let g = RENDER_GEN.fetch_add(1, AtomicOrdering::Relaxed) + 1;
-    // 新世代从无在途帧开始：清掉旧线程的残留时间戳。
-    FRAME_START_MS.store(0, AtomicOrdering::Relaxed);
-    g
-}
-
-/// 当前世代号（`render_thread` 启动时捕获，随每次帧心跳回写）。
-pub fn render_generation() -> u64 {
-    RENDER_GEN.load(AtomicOrdering::Relaxed)
-}
-
-/// 标记一帧开始（render 线程进入 [`render`] 前调用，携带本线程捕获的世代号）。
-/// 旧线程若在此处写入，`render_frame_end` 的世代检查会使其自相矛盾——
-/// 所以这里只在 gen == 当前世代时才写，杜绝旧线程刷新在途时间。
-pub fn render_frame_begin(gen: u64) {
-    // 只有当前活跃世代才允许开启新在途帧；旧线程的调用直接丢弃。
-    if gen != RENDER_GEN.load(AtomicOrdering::Relaxed) {
-        return;
-    }
-    // ⚠️ 必须与看门狗调用方传入的 now_ms 同一时钟（GetTickCount64 = 系统运行毫秒）。
-    // 曾用 SystemTime::now()（UNIX 纪元毫秒，~1.789e12）：与 tick 毫秒（~1e7）相减
-    // saturating 归零 → 5s 软停摆从未触发，每次卡死都掉回 30s 纪元路径。
-    // 2026-09-12 深夜两次带探针复现（probe_1350/1400）抓出，编译与单测均无法发现。
-    FRAME_START_MS.store(
-        unsafe { windows::Win32::System::SystemInformation::GetTickCount64() },
-        AtomicOrdering::Relaxed,
-    );
-}
-
-/// 标记一帧结束（render 返回后调用）。**只有当前世代的线程才能清标记**——
-/// 旧线程（已被 respawn 淘汰）的迟到写入必须被忽略，否则会误清新线程的在途帧。
-pub fn render_frame_end(gen: u64) {
-    if gen != RENDER_GEN.load(AtomicOrdering::Relaxed) {
-        return; // 旧世代：丢弃
-    }
-    FRAME_START_MS.store(0, AtomicOrdering::Relaxed);
-}
-
-/// 帧恢复（当前世代已在途帧归零）时清零软停摆闸门，允许未来重新检测。
-fn clear_wedge_gate() {
-    WEDGE_RESPAWNED.store(false, AtomicOrdering::Relaxed);
+    let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    frame.generation += 1;
+    frame.started_at = 0;
+    frame.in_d2d = false;
+    WATCHDOG_PENDING_MS.store(0, AtomicOrdering::Relaxed);
+    WATCHDOG_LOGGED.store(false, AtomicOrdering::Relaxed);
     WATCHDOG_WEDGED.store(false, AtomicOrdering::Relaxed);
+    frame.generation
+}
+
+pub fn render_generation() -> u64 {
+    frame_progress().generation
+}
+
+pub fn render_frame_begin(generation: u64) {
+    let started_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    if generation == frame.generation {
+        frame.started_at = started_at;
+    }
+}
+
+pub fn render_frame_end(generation: u64, completed_epoch: Option<u64>) {
+    let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    if generation == frame.generation {
+        frame.started_at = 0;
+        frame.in_d2d = false;
+        if let Some(epoch) = completed_epoch {
+            frame.handled_epoch = epoch;
+        }
+    }
+}
+
+pub(crate) fn note_render_request() {
+    RENDER_EPOCH.fetch_add(1, AtomicOrdering::Release);
+}
+
+pub(crate) fn requested_epoch() -> u64 {
+    RENDER_EPOCH.load(AtomicOrdering::Acquire)
 }
 
 /// 看门狗动作：告诉调用方（采样线程）该做什么。调用方持有 overlay hwnd，
@@ -481,46 +490,27 @@ pub fn render_watchdog_tick(now_ms: u64) -> WatchdogAction {
     // ── 软停摆快检（优先于纪元判据）──
     // 一帧超过阈值没画完 = 渲染线程卡在某个原生调用里（不是死、是阻塞，旧线程
     // 无法被取消）。阈值远小于 30s 纪元阈值，把「悬浮窗冻结」大幅缩短。
-    // ⚠️ 幂等：同一次停摆只 respawn 一次（WEDGE_RESPAWNED 闸门），否则每个采样
-    // tick 都会新建线程，造成线程泄漏。
-    // ⚠️ 世代隔离：只认当前世代的帧心跳。旧线程（卡在原生调用里）迟到的
-    // render_frame_end 带旧 gen，被 render_frame_end 忽略，不会误清新线程的标记。
     const HARD_STALL_MS: u64 = 5_000;
-    let f_start = FRAME_START_MS.load(AtomicOrdering::Relaxed);
-    if f_start != 0 {
-        let fage = now_ms.saturating_sub(f_start);
-        if fage > HARD_STALL_MS {
-            if !WATCHDOG_WEDGED.swap(true, AtomicOrdering::Relaxed) {
-                crate::probe::log(&format!(
-                    "render watchdog: frame in-progress for {fage}ms (render thread wedged in native call?)"
-                ));
-            }
-            // 幂等闸门：本次停摆只触发一次 respawn。旧线程即使永不返回，
-            // 也不会被反复重开（不会无限泄漏线程）。
-            if !WEDGE_RESPAWNED.swap(true, AtomicOrdering::Relaxed) {
-                // 会话级硬上限：超过 RESPAWN_BUDGET 次不再新建线程（旧线程无法回收），
-                // 直接落到下面的 D2D 回退分支，避免线程无限累积。
-                if take_respawn_budget("frame wedge") {
-                    return WatchdogAction::Respawn; // 触发一次 respawn
-                }
-            }
-            // 已 respawn 过但当前世代仍在途超过阈值 → 新线程也卡住了。
-            // 优先按「D2D 原生调用卡死」处置：禁用 D2D 并持久化回退 GDI。
-            // 若本来就是 GDI 引擎（D2D 已禁），不误报，退化为等纪元判据。
-            if !D2D_BROKEN.load(AtomicOrdering::SeqCst) {
-                crate::probe::log(
-                    "render watchdog: fresh thread also wedged -> disable D2D (persist GDI)",
-                );
-                return WatchdogAction::DisableD2d;
-            }
-            return WatchdogAction::None; // 不再重复 respawn
+    let frame = frame_progress();
+    let frame_start = frame.started_at;
+    if frame_start != 0 && now_ms.saturating_sub(frame_start) > HARD_STALL_MS {
+        if !WATCHDOG_WEDGED.swap(true, AtomicOrdering::Relaxed) {
+            crate::probe::log("render watchdog: native render call stalled");
         }
-    } else {
-        // 当前世代无在途帧 → 渲染线程空闲且健康，清零闸门，允许未来重新检测。
-        clear_wedge_gate();
+        if !take_respawn_budget("frame stalled") {
+            return WatchdogAction::None;
+        }
+        return if frame.in_d2d && !D2D_BROKEN.load(AtomicOrdering::Relaxed) {
+            WatchdogAction::DisableD2d
+        } else {
+            WatchdogAction::Respawn
+        };
     }
-    let pending = RENDER_EPOCH.load(AtomicOrdering::Relaxed)
-        != HANDLED_EPOCH.load(AtomicOrdering::Relaxed);
+    if frame_start == 0 {
+        WATCHDOG_WEDGED.store(false, AtomicOrdering::Relaxed);
+    }
+
+    let pending = requested_epoch() != frame.handled_epoch;
     if !pending {
         WATCHDOG_PENDING_MS.store(0, AtomicOrdering::Relaxed);
         WATCHDOG_LOGGED.store(false, AtomicOrdering::Relaxed);
@@ -558,10 +548,8 @@ pub fn render_watchdog_tick(now_ms: u64) -> WatchdogAction {
 /// 所有非时钟驱动的重绘请求（快照推送 / 设置变更 / 自愈扩缩窗）都必须走
 /// 这里；秒对齐 CLOCK 定时器的例行唤醒**不得**自增纪元（否则快速路径失效）。
 pub fn request_render(hwnd: HWND) {
-    RENDER_EPOCH.fetch_add(1, AtomicOrdering::Relaxed);
-    // ⚠️ 返回值必须判（审查项 2.1.3）：纪元已在上一行自增，投不出去就是
-    // 「标记为已请求、但没人被叫醒」。旧写法 `let _ =` 把它整个吞掉，最坏要等
-    // 30 s 纪元判据触发 respawn 才暴露；现在交还排队权 + 留痕 ⇒ 下一个请求即刻重试。
+
+
     let wake = unsafe {
         PostMessageW(
             hwnd,
@@ -571,9 +559,9 @@ pub fn request_render(hwnd: HWND) {
         )
     };
     if let Err(e) = wake {
-        crate::render_thread::note_wake_lost();
+
         crate::probe::log(&format!(
-            "gdi: 渲染唤醒消息投递失败（{e}）—— 已交还排队权，下一个请求重试"
+            "gdi: 渲染唤醒消息投递失败（{e}）—— 下一个请求重试"
         ));
     }
 }
@@ -609,8 +597,11 @@ static D2D_BROKEN: AtomicBool = AtomicBool::new(false);
 const D2D_BIND_FAIL_THRESHOLD: u32 = 5;
 
 /// 看门狗 DisableD2d 动作的公开入口（供采样线程在持有 hwnd 时调用）。
-pub fn disable_d2d_and_persist(hwnd: HWND) {
-    mark_d2d_broken_and_persist_gdi(hwnd);
+pub fn disable_d2d_for_session() {
+    if !D2D_BROKEN.swap(true, AtomicOrdering::SeqCst) {
+        crate::probe::degrade("render watchdog: D2D stalled; using GDI for this session");
+    }
+    force_full_refresh();
 }
 
 /// **UI 线程侧**的 D2D 回退落地：改写 Config 并持久化。
@@ -725,7 +716,20 @@ const MAX_WIN: i32 = 2048;
 ///
 /// **脏检查**：内容与上一帧完全一致时整帧跳过——不建画布、不建 DIB、
 /// 不 `UpdateLayeredWindow`。静止的机器上这会把渲染开销打到 0。
-pub fn render(hwnd: HWND, snap: &Snapshot, cfg: &Config) {
+pub fn render(hwnd: HWND, snap: &Snapshot, cfg: &Config, epoch: u64) {
+    if !worker_is_current() {
+        return;
+    }
+    let revision = DIB_REVISION.load(AtomicOrdering::Acquire);
+    DIB.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.revision != Some(revision) {
+            unsafe { cache.free() };
+            cache.revision = Some(revision);
+            invalidate_present_size();
+            force_full_refresh();
+        }
+    });
     let t0 = perf::begin();
     // 渲染入口探针（14:44:04 冻结定位）：rt wake 有而本行无 → 挂在
     // render_once 预处理（RENDER_CFG/snap_get）；本行有而 d2d render cfg
@@ -752,8 +756,8 @@ pub fn render(hwnd: HWND, snap: &Snapshot, cfg: &Config) {
         };
         let alpha_pct_x100 = (alpha_pct_f.clamp(1.0, 100.0) * 100.0) as u32;
         if !animating
-            && HANDLED_EPOCH.load(AtomicOrdering::Relaxed)
-                == RENDER_EPOCH.load(AtomicOrdering::Relaxed)
+            && frame_progress().handled_epoch == epoch
+            && LAST_FRAME_HASH.load(AtomicOrdering::Relaxed) != u64::MAX
             && aaxsyspulse_ui::clock::get().2 == LAST_PRESENTED_SEC.load(AtomicOrdering::Relaxed)
             && !FORCE_FULL_REFRESH.load(AtomicOrdering::Relaxed)
             // 审查 142：上屏失败置位的整窗闸门必须打穿快速跳过 ——
@@ -816,9 +820,14 @@ pub fn render(hwnd: HWND, snap: &Snapshot, cfg: &Config) {
                 crate::probe::log("engine=D2d (high quality) — first frame");
             }
             static D2D_FAILS: AtomicU32 = AtomicU32::new(0);
+            set_d2d_phase(true);
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 render_d2d(hwnd, snap, cfg, renderer, width, height, src_alpha, alpha_pct_f, animating, t0)
             }));
+            if !worker_is_current() {
+                return;
+            }
+            set_d2d_phase(false);
             match outcome {
                 Ok(true) => {
                     D2D_FAILS.store(0, AtomicOrdering::Relaxed);
@@ -876,8 +885,6 @@ pub fn render(hwnd: HWND, snap: &Snapshot, cfg: &Config) {
         }
 
         let sig = renderer.hash_from_cells(&cells, cfg, width, height, src_alpha);
-        // 本帧已受理当前纪元（无论后续绘制还是指纹跳过，画面都已是最新）。
-        HANDLED_EPOCH.store(RENDER_EPOCH.load(AtomicOrdering::Relaxed), AtomicOrdering::Relaxed);
         if LAST_FRAME_HASH.load(std::sync::atomic::Ordering::Relaxed) == sig {
             perf::note_skipped();
             // 动画未走完但帧被跳过（理论上只在末帧重复时发生）：继续驱动定时器
@@ -889,71 +896,71 @@ pub fn render(hwnd: HWND, snap: &Snapshot, cfg: &Config) {
         LAST_FRAME_HASH.store(sig, std::sync::atomic::Ordering::Relaxed);
 
         // 画布复用（P2）：尺寸不变时只清零，不再分配
-        let surface = SURFACE.get_or_init(|| Mutex::new(SoftwareSurface::new(0, 0)));
-        // 中毒恢复：与 render_thread / window 的处理风格保持一致。旧实现直接 return
-        // → 一次 panic 之后**所有帧永久静默跳过**，窗口冻结且无任何日志。
-        let mut surface = surface.lock().unwrap_or_else(|e| {
-            crate::probe::log("render: SURFACE mutex poisoned -> recovering inner value");
-            e.into_inner()
+        SURFACE.with(|surface| {
+            let mut surface = surface.borrow_mut();
+            surface.resize(width.max(1), height.max(1));
+
+            // 脏区（A1）：alpha / cell 数 / cell 位置变化 → 整窗；否则内容变化的 cell
+            // 按包围盒**连通分量**聚成若干脏矩形（空隙不再被捎带上传）。
+            // changed 位图供 paint 跳过未变化 cell（标签不重画，v3 性能档）。
+            // ⚠️ 尺寸相对上次送屏有变 → 画布与 DIB 都被清零重建，必须整窗重画+整窗上传，
+            // 否则脏矩形上传会让非脏区域变全透明（实测：上半部分和左侧消失）。
+            let (mut dirty, mut changed) = compute_dirty(&cells, src_alpha);
+            // 设置面板触发的重绘：强制整窗（局部 ULW 在部分合成器上不生效 → 颜色/粗细
+            // 「看起来没刷新」，实测证据见 force_full_refresh 注释）。
+            // 审查 395：尺寸只查询不提交 —— 上屏成功后才记录（commit_present_size）。
+            if take_force_full() || present_size_differs(width, height) {
+                dirty = Dirty::Full;
+                changed = vec![true; cells.len()];
+            }
+            // 时钟秒变化 → 曾强制整窗（旧注释：Rect 局部上传 ULW 成功但不重混）。
+            // ✅ 根因已修（2026-09-12）：那不是驱动/DWM 问题，是 upload_dib 里
+            // pptSrc 坐标语义错误（2× 偏移），对照实验见 docs/悬浮窗性能恢复计划.md。
+            // 脏矩形上传恢复信任，时钟秒走正常脏区路径（多矩形后只上传时间格本身）。
+            let present_sec = aaxsyspulse_ui::clock::get().2;
+
+            // 绘制（A3：仅首帧/alpha/布局变化才整画布清零，否则只清脏区 cell）
+            renderer.paint(
+                &mut surface,
+                snap,
+                cfg,
+                &cells,
+                dirty.is_full(),
+                if dirty.is_full() { None } else { Some(&changed) },
+            );
+
+            // 跳过上屏的帧（Rects 空，无像素变化）返回 true：该秒的画面内容
+            // 本就已在窗口上，快速跳过路径据此记账是正确的。
+            let presented = present(hwnd, &surface, width, height, src_alpha, &dirty);
+            if !worker_is_current() {
+                return;
+            }
+            if presented {
+                LAST_PRESENTED_SEC.store(present_sec, AtomicOrdering::Relaxed);
+                // 审查 395：上屏成功才提交尺寸记录。
+                commit_present_size(width, height);
+            } else {
+                // 上屏失败（GetDC/DIB 分配/ULW 失败）：回滚指纹，让下一帧重试，
+                // 否则相同内容的帧会被指纹跳过 → 窗口永久冻结在旧帧。
+                LAST_FRAME_HASH.store(u64::MAX, AtomicOrdering::Relaxed);
+            }
+
+            // 记录本帧实际送屏的 alpha 作为下一次过渡的起点
+            RENDERED_PCT_X100.store((alpha_pct_f.clamp(1.0, 100.0) * 100.0) as u32, AtomicOrdering::Relaxed);
+
+            // 动画未走完 → 定期器拉下一帧；走完 → 停表归零开销
+            if animating {
+                let _ = SetTimer(hwnd, ANIM_TIMER_ID, 16, None);
+            } else {
+                let _ = KillTimer(hwnd, ANIM_TIMER_ID);
+            }
+
+            // 窗口尺寸与内容自然尺寸漂移过大（项开关/风格切换后未 fit）时兜底校正
+            if (nat_w - width).abs() > 8 || (nat_h - height).abs() > 8 {
+                drop(surface);
+                fit_window(hwnd, cfg);
+            }
         });
-        surface.resize(width.max(1), height.max(1));
-
-        // 脏区（A1）：alpha / cell 数 / cell 位置变化 → 整窗；否则内容变化的 cell
-        // 按包围盒**连通分量**聚成若干脏矩形（空隙不再被捎带上传）。
-        // changed 位图供 paint 跳过未变化 cell（标签不重画，v3 性能档）。
-        // ⚠️ 尺寸相对上次送屏有变 → 画布与 DIB 都被清零重建，必须整窗重画+整窗上传，
-        // 否则脏矩形上传会让非脏区域变全透明（实测：上半部分和左侧消失）。
-        let (mut dirty, mut changed) = compute_dirty(&cells, src_alpha);
-        // 设置面板触发的重绘：强制整窗（局部 ULW 在部分合成器上不生效 → 颜色/粗细
-        // 「看起来没刷新」，实测证据见 force_full_refresh 注释）。
-        // 审查 395：尺寸只查询不提交 —— 上屏成功后才记录（commit_present_size）。
-        if take_force_full() || present_size_differs(width, height) {
-            dirty = Dirty::Full;
-            changed = vec![true; cells.len()];
-        }
-        // 时钟秒变化 → 曾强制整窗（旧注释：Rect 局部上传 ULW 成功但不重混）。
-        // ✅ 根因已修（2026-09-12）：那不是驱动/DWM 问题，是 upload_dib 里
-        // pptSrc 坐标语义错误（2× 偏移），对照实验见 docs/悬浮窗性能恢复计划.md。
-        // 脏矩形上传恢复信任，时钟秒走正常脏区路径（多矩形后只上传时间格本身）。
-        let present_sec = aaxsyspulse_ui::clock::get().2;
-
-        // 绘制（A3：仅首帧/alpha/布局变化才整画布清零，否则只清脏区 cell）
-        renderer.paint(
-            &mut surface,
-            snap,
-            cfg,
-            &cells,
-            dirty.is_full(),
-            if dirty.is_full() { None } else { Some(&changed) },
-        );
-
-        // 跳过上屏的帧（Rects 空，无像素变化）返回 true：该秒的画面内容
-        // 本就已在窗口上，快速跳过路径据此记账是正确的。
-        if present(hwnd, &surface, width, height, src_alpha, &dirty) {
-            LAST_PRESENTED_SEC.store(present_sec, AtomicOrdering::Relaxed);
-            // 审查 395：上屏成功才提交尺寸记录。
-            commit_present_size(width, height);
-        } else {
-            // 上屏失败（GetDC/DIB 分配/ULW 失败）：回滚指纹，让下一帧重试，
-            // 否则相同内容的帧会被指纹跳过 → 窗口永久冻结在旧帧。
-            LAST_FRAME_HASH.store(u64::MAX, AtomicOrdering::Relaxed);
-        }
-
-        // 记录本帧实际送屏的 alpha 作为下一次过渡的起点
-        RENDERED_PCT_X100.store((alpha_pct_f.clamp(1.0, 100.0) * 100.0) as u32, AtomicOrdering::Relaxed);
-
-        // 动画未走完 → 定期器拉下一帧；走完 → 停表归零开销
-        if animating {
-            let _ = SetTimer(hwnd, ANIM_TIMER_ID, 16, None);
-        } else {
-            let _ = KillTimer(hwnd, ANIM_TIMER_ID);
-        }
-
-        // 窗口尺寸与内容自然尺寸漂移过大（项开关/风格切换后未 fit）时兜底校正
-        if (nat_w - width).abs() > 8 || (nat_h - height).abs() > 8 {
-            drop(surface);
-            fit_window(hwnd, cfg);
-        }
     }
     perf::end_render(t0);
 }
@@ -1119,12 +1126,7 @@ fn dirty_components(cells: &[CellSig], changed: &[bool]) -> Vec<RECT> {
     acc.into_iter().map(|(_, rect)| rect).collect()
 }
 
-/// 逐帧复用的离屏画布（P2）。
-///
-/// 实际由**渲染线程**访问（性能路径；审查 151：原注释"只在 UI 线程访问、
-/// 实际无竞争"已不成立 —— 渲染已迁专职线程，且 respawn 期间可能两代线程
-/// 并存）。`Mutex` 满足 `Sync` 要求并把两代线程的竞争窗口天然串行化。
-static SURFACE: OnceLock<Mutex<SoftwareSurface>> = OnceLock::new();
+
 
 /// DIB 缓存（P2）：位图/内存 DC 按尺寸复用。
 ///
@@ -1132,6 +1134,7 @@ static SURFACE: OnceLock<Mutex<SoftwareSurface>> = OnceLock::new();
 /// 再 `DeleteObject` 销毁 —— 每帧一次，纯浪费。这里只在尺寸真的变化时重建。
 #[derive(Default)]
 struct DibCache {
+    revision: Option<u64>,
     w: i32,
     h: i32,
     dc: isize,
@@ -1140,18 +1143,30 @@ struct DibCache {
     bits: isize,
 }
 
-static DIB: OnceLock<Mutex<DibCache>> = OnceLock::new();
+thread_local! {
+    static DIB: RefCell<DibCache> = RefCell::new(DibCache::default());
+    static SURFACE: RefCell<SoftwareSurface> = RefCell::new(SoftwareSurface::new(0, 0));
+    static WORKER_GENERATION: Cell<u64> = const { Cell::new(0) };
+}
 
-/// 释放 DIB 缓存（窗口销毁 / DPI 变化时调用）。
+static DIB_REVISION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn set_worker_generation(generation: u64) {
+    WORKER_GENERATION.set(generation);
+}
+
+fn worker_is_current() -> bool {
+    WORKER_GENERATION.get() == render_generation()
+}
+
 pub fn invalidate_dib_cache() {
-    // DIB 已销毁：下次 present 面对的是全新清零 DIB，必须整窗上传
-    invalidate_present_size();
-    if let Some(c) = DIB.get() {
-        // 审查 397：与 present/upload_dib 的口径一致 —— 中毒恢复继续释放，
-        // HBITMAP/DC 不再因静默跳过而泄漏。
-        let mut c = c.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe { c.free() };
-        *c = DibCache::default();
+    DIB_REVISION.fetch_add(1, AtomicOrdering::Release);
+    force_full_refresh();
+}
+
+impl Drop for DibCache {
+    fn drop(&mut self) {
+        unsafe { self.free() };
     }
 }
 
@@ -1281,24 +1296,21 @@ unsafe fn present_impl(
     src_alpha: u8,
     dirty: &Dirty,
 ) -> bool {
+    if !worker_is_current() {
+        return false;
+    }
+    set_d2d_phase(false);
     let screen_dc = GetDC(hwnd);
     if screen_dc.is_invalid() {
         return false;
     }
 
-    let dib = DIB.get_or_init(|| Mutex::new(DibCache::default()));
     // 中毒恢复（同上），不再静默放弃渲染。
-    let mut dib = dib.lock().unwrap_or_else(|e| {
-        crate::probe::log("render: DIB mutex poisoned -> recovering inner value");
-        e.into_inner()
-    });
-    let Some((mem_dc, bits)) = dib.get(screen_dc, width, height) else {
-        drop(dib);
+    let Some((mem_dc, bits)) = DIB.with(|dib| dib.borrow_mut().get(screen_dc, width, height)) else {
         let _ = ReleaseDC(hwnd, screen_dc);
         return false;
     };
 
-    // pptDst 传 NULL：保持窗口当前位置。
     // 若传 Some((0,0))，UpdateLayeredWindow 会把窗口挪到该坐标——
     // 这正是旧版"一拖动就弹回原位"的元凶（每帧渲染都重置位置）。
     let sz = SIZE { cx: width, cy: height };
@@ -1309,7 +1321,9 @@ unsafe fn present_impl(
         AlphaFormat: windows::Win32::Graphics::Gdi::AC_SRC_ALPHA as u8,
     };
 
-    let ok = if dirty_disabled() || matches!(dirty, Dirty::Full) {
+    let ok = if !worker_is_current() {
+        false
+    } else if dirty_disabled() || matches!(dirty, Dirty::Full) {
         // A2 整窗拷贝（历史：187KB 中间拷贝在 Full 帧不可避免）
         if let Some(surface) = surface {
             let rect = RECT { left: 0, top: 0, right: width, bottom: height };
@@ -1342,7 +1356,9 @@ unsafe fn present_impl(
             }
             let mut all_ok = true;
             for r in rects {
-                if !ulw_indirect_rect(hwnd, screen_dc, mem_dc, width, height, &bf, r) {
+                if !worker_is_current()
+                    || !ulw_indirect_rect(hwnd, screen_dc, mem_dc, width, height, &bf, r)
+                {
                     all_ok = false;
                     break; // 失败即止：闸门保证下一帧整窗恢复
                 }
@@ -1352,10 +1368,12 @@ unsafe fn present_impl(
     } else {
         false
     };
-    if !ok {
-        note_present_failure(label);
-    } else {
-        note_present_success();
+    if worker_is_current() {
+        if ok {
+            note_present_success();
+        } else {
+            note_present_failure(label);
+        }
     }
 
     // P2：不删除 mem_dc / bitmap —— 它们留在 DIB 缓存里逐帧复用。
@@ -1477,8 +1495,6 @@ fn render_d2d(
         // layout —— 双倍 build_rows，且把第二次 layout 藏进 seg_hash 时段，
         // P0 四段分解（seg_layout / seg_hash）的读数会失真。
         let base = renderer.hash_from_cells(&cells, cfg, width, height, src_alpha);
-        // 本帧已受理当前纪元（见 GDI 分支同名注释）。
-        HANDLED_EPOCH.store(RENDER_EPOCH.load(AtomicOrdering::Relaxed), AtomicOrdering::Relaxed);
         let sig = base ^ ENGINE_HASH_XOR;
         if LAST_FRAME_HASH.load(std::sync::atomic::Ordering::Relaxed) == sig {
             perf::note_skipped();
@@ -1515,14 +1531,7 @@ fn render_d2d(
         if screen_dc.is_invalid() {
             return false;
         }
-        let dib = DIB.get_or_init(|| Mutex::new(DibCache::default()));
-        // 中毒恢复（同上），不再静默放弃渲染。
-        let mut dib = dib.lock().unwrap_or_else(|e| {
-            crate::probe::log("render: DIB mutex poisoned -> recovering inner value");
-            e.into_inner()
-        });
-        let Some((mem_dc, _bits)) = dib.get(screen_dc, width, height) else {
-            drop(dib);
+        let Some((mem_dc, _)) = DIB.with(|dib| dib.borrow_mut().get(screen_dc, width, height)) else {
             let _ = ReleaseDC(hwnd, screen_dc);
             return false;
         };
@@ -1533,7 +1542,6 @@ fn render_d2d(
             Some(s) => s,
             None => {
                 crate::probe::log("d2d bind FAILED (no RT) — gdi fallback this frame");
-                drop(dib);
                 let _ = ReleaseDC(hwnd, screen_dc);
                 LAST_FRAME_HASH.store(u64::MAX, AtomicOrdering::Relaxed);
                 return false; // 失败：调用方走 GDI 分支兜底
@@ -1557,7 +1565,6 @@ fn render_d2d(
         if !ended {
             // 设备丢失/状态错误：本帧跳过上屏并回滚指纹，改走 GDI 分支兜底；
             // 下帧 bind 会重建 RT 重试 D2D。
-            drop(dib);
             let _ = ReleaseDC(hwnd, screen_dc);
             LAST_FRAME_HASH.store(u64::MAX, AtomicOrdering::Relaxed);
             return false;
@@ -1576,7 +1583,6 @@ fn render_d2d(
             crate::probe::log(&format!(
                 "d2d self-heal width: text_right={text_right:.1} need={need_w} win={width} -> widen + retry"
             ));
-            drop(dib);
             let _ = ReleaseDC(hwnd, screen_dc);
             LAST_FRAME_HASH.store(u64::MAX, AtomicOrdering::Relaxed);
             fit_window_to(hwnd, cfg, need_w, height);
@@ -1591,7 +1597,6 @@ fn render_d2d(
             crate::probe::log(&format!(
                 "d2d self-heal shrink: fit_w={fit_w} win={width} -> shrink + retry"
             ));
-            drop(dib);
             let _ = ReleaseDC(hwnd, screen_dc);
             LAST_FRAME_HASH.store(u64::MAX, AtomicOrdering::Relaxed);
             fit_window_to(hwnd, cfg, fit_w, height);
@@ -1601,15 +1606,17 @@ fn render_d2d(
         }
         crate::probe::log_lazy(|| format!("d2d PAINT-DONE -> upload {}x{} dirty={}", width, height, fmt_dirty(&dirty)));
 
-        // 释放 DIB 锁再上屏：present_impl 内部会重新加锁取同一份 mem_dc。
-        // std Mutex 不可重入——上一轮补 begin_draw 后 end_draw 成功、执行流抵达
-        // upload，若仍持有锁即同线程死锁（悬浮窗线程卡死 → 重启仍卡 → 设置打不开）。
-        drop(dib);
+
+
         let t_upload = perf::begin();
         // 卡死探针（2026-09-12 事故遗留；审查 403：log_lazy 默认零成本，
         // 复测时 AAXSYSPULSE_PROBE=1 打开即可，不再常驻开销）。
         crate::probe::log_lazy(|| format!("upload-begin {width}x{height} dirty={}", fmt_dirty(&dirty)));
         let uploaded = upload_dib(hwnd, width, height, src_alpha, &dirty);
+        if !worker_is_current() {
+            let _ = ReleaseDC(hwnd, screen_dc);
+            return true;
+        }
         crate::probe::log_lazy(|| format!("upload-end ok={uploaded}"));
         // 恢复计划 0.3 实验：脏区面积占比。区分两个假设——
         // ① pct≈100：脏区物理上≈整窗，prcDirty 无罪，接受现状；
@@ -1790,9 +1797,7 @@ fn ensure_content_fits(hwnd: HWND, cfg: &Config, nat_w: i32, nat_h: i32, width: 
 /// 用户观感即"设置改了不立刻刷新"。WM_RECONFIG 前调用本函数强制失效。
 pub fn invalidate_frame_hash() {
     LAST_FRAME_HASH.store(u64::MAX, AtomicOrdering::Relaxed);
-    // 快速跳过路径同步失效：设置变更（指纹失效）必须立即重绘，
-    // 不能被"秒未变 ∧ 纪元未变"的快速路径吞掉。
-    RENDER_EPOCH.fetch_add(1, AtomicOrdering::Relaxed);
+
 }
 
 #[cfg(test)]

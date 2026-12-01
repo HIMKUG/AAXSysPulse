@@ -18,7 +18,7 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Mutex, OnceLock};
 
 use aaxsyspulse_core::config::appearance;
 use aaxsyspulse_core::config::ini::Ini;
@@ -643,9 +643,12 @@ fn run_migration_if_needed() {
 
 /// 加载配置：迁移（如需）→ 5 文件载入（缺文件回退默认）→ version 校验 → 缺文件补默认。
 ///
-/// 返回 `Result`：版本跨度过大（`max - min > 1`）时返回 `Err`，调用方必须弹窗处理，
-/// 不得静默按某个版本解析（否则旧格式文件的字段会被静默忽略 → 配置丢失）。
+/// 版本跨度过大时返回 `Err` 并禁止常规保存。登录启动可临时使用默认配置，
+/// 手动启动仍由用户决定是否重置。
 pub fn load_config() -> Result<Config, ConfigError> {
+    if !flush_config_writes() {
+        probe::degrade("config_io: could not drain queued writes before loading");
+    }
     // 迁移（如需）
     run_migration_if_needed();
 
@@ -676,7 +679,10 @@ pub fn load_config() -> Result<Config, ConfigError> {
     parse_file_scoped(&dir, lay_file, &mut cfg, |c, t| layout::parse(style, c, t));
 
     // ── version 一致性检查（span > 1 直接拒绝）──
-    check_version_consistency(&dir)?;
+    if let Err(error) = check_version_consistency(&dir) {
+        mark_degraded("configuration version mismatch");
+        return Err(error);
+    }
 
     // ── 缺哪个文件补哪个 ──
     ensure_default_files(&cfg);
@@ -689,15 +695,7 @@ pub fn load_config() -> Result<Config, ConfigError> {
 /// 返回 `false` = 未写入。降级加载会话（见 [`config_degraded`]）一律拒绝，
 /// 否则内存里的默认值会把用户其余设置覆盖掉。
 pub fn save_config(cfg: &Config) -> bool {
-    if config_degraded() {
-        // 审查 049：GUI 子系统看不到 eprintln!，用户可见警告走 degrade 流。
-        probe::degrade("config_io: 配置处于降级加载态，本次拒绝落盘（详见 .broken.<ts> 备份）");
-        return false;
-    }
-    match config_dir() {
-        Some(d) => write_bundle(&d, &bundle_for(cfg)),
-        None => false,
-    }
+    save_config_tracked(cfg).is_some_and(|result| result.recv().unwrap_or(false))
 }
 
 /// 全量同步落盘（**5 个文件**，含横 / 竖两个布局）。
@@ -712,18 +710,7 @@ pub fn save_config(cfg: &Config) -> bool {
 /// 这条路径**正是**降级闸门等待的「用户显式确认」：弹窗里用户已经看过
 /// 「全部重置为默认值」并点了「是」，故写成功后解除降级态、恢复正常保存。
 pub fn save_config_all(cfg: &Config) -> bool {
-    let dir = match config_dir() {
-        Some(d) => d,
-        None => return false,
-    };
-    let _ = std::fs::create_dir_all(&dir);
-    for name in ALL_FILES {
-        let src = dir.join(name);
-        if src.exists() {
-            let _ = std::fs::copy(&src, dir.join(format!("{}.bak", name)));
-        }
-    }
-    let ok = write_bundle(&dir, &bundle_all(cfg));
+    let ok = queue_save(bundle_all(cfg), true).is_some_and(|result| result.recv().unwrap_or(false));
     if ok {
         clear_degraded();
     }
@@ -739,132 +726,92 @@ fn clear_degraded() {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// 异步保存：写线程持有一个 pending bundle，每次只写最新一次（合并去重）
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// 异步写线程传输单元。
-struct Bundle {
-    files: Vec<(String, String)>,
-}
-
-// ══════════════════════════════════════════════════════════════════════════════
-// ⚠️ 以下三个 State 访问器**必须**是模块级函数里的 `static`。
-//
-// 旧实现把 `PENDING` / `SHUTDOWN` / `NOTIFY` 分别声明在 `start_writer_thread` /
-// `save_config_async` / `shutdown_writer` 三个**函数体内**。Rust 中函数体 static 是
-// 各自独立的项（不共享存储），三个函数互相看不见对方的那一份，于是：
-//   * `save_config_async` 写的 pending 写线程读不到（两个不同的 Mutex）；
-//   * `save_config_async` 读的 NOTIFY 从未被 set → **恒返回 false**，且从不通知；
-//   * 写线程永远阻塞在 `rx.recv()` → **从来没有写过一次盘**；
-//   * `shutdown_writer` 的两个 static 全为空 → 完全空操作。
-// 结果：UI 线程的设置改动从不落盘，只有关窗 flush 与进程退出才写（强杀/崩溃/关机
-// 全丢）。2026-09-15 审计定位（Critical）。
-//
-// 注意：静态量必须定义在**同一作用域**，否则又会退化成互不可见的独立项。
-// ══════════════════════════════════════════════════════════════════════════════
-static WRITER_PENDING: std::sync::OnceLock<Arc<Mutex<Option<Bundle>>>> =
-    std::sync::OnceLock::new();
-static WRITER_SHUTDOWN: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
-static WRITER_NOTIFY: std::sync::OnceLock<mpsc::Sender<()>> = std::sync::OnceLock::new();
-
-/// 写盘串行化锁：同步 `save_config` 与异步写线程可能并发（见 `write_bundle`）。
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-fn writer_pending() -> &'static Arc<Mutex<Option<Bundle>>> {
-    WRITER_PENDING.get_or_init(|| Arc::new(Mutex::new(None)))
+enum WriteRequest {
+    Save {
+        dir: std::path::PathBuf,
+        files: Vec<(String, String)>,
+        backup: bool,
+        result: mpsc::Sender<bool>,
+    },
+    Flush(mpsc::Sender<()>),
 }
 
-fn writer_shutdown() -> &'static Arc<AtomicBool> {
-    WRITER_SHUTDOWN.get_or_init(|| Arc::new(AtomicBool::new(false)))
-}
+static WRITER: OnceLock<Option<mpsc::Sender<WriteRequest>>> = OnceLock::new();
 
-fn writer_notify() -> &'static std::sync::OnceLock<mpsc::Sender<()>> {
-    &WRITER_NOTIFY
-}
-
-fn start_writer_thread() {
-    // 审查 055：检查-启动-发布三步收进 get_or_init —— 并发首次保存只会起
-    // 一个写线程（原"先 get 再 spawn 再 set"非原子，可能各起一个）。
-    WRITER_NOTIFY.get_or_init(|| {
-        let (notify_tx, rx) = mpsc::channel();
-        let pending_c = writer_pending().clone();
-        let shutdown_c = writer_shutdown().clone();
-
-        let spawned = std::thread::Builder::new()
-            .name("config-writer".into())
-            .spawn(move || {
-                while rx.recv().is_ok() {
-                    if shutdown_c.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let bundle = {
-                        let mut lock = pending_c.lock().unwrap_or_else(|e| e.into_inner());
-                        lock.take()
-                    };
-                    if let Some(bundle) = bundle {
-                        if let Some(d) = config_dir() {
-                            write_bundle(&d, &bundle.files);
+fn start_writer() -> Option<mpsc::Sender<WriteRequest>> {
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("config-writer".into())
+        .spawn(move || {
+            for request in rx {
+                match request {
+                    WriteRequest::Save { dir, files, backup, result } => {
+                        let ok = (backup || !config_degraded())
+                            && (!backup || backup_files(&dir, &files))
+                            && write_bundle(&dir, &files);
+                        if !ok {
+                            probe::degrade("config_io: configuration write failed");
                         }
+                        let _ = result.send(ok);
                     }
-                    if shutdown_c.load(Ordering::SeqCst) {
-                        break;
-                    }
-                }
-                // 退出前把最后一次 pending 落盘
-                if let Some(bundle) = pending_c.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    if let Some(d) = config_dir() {
-                        write_bundle(&d, &bundle.files);
+                    WriteRequest::Flush(result) => {
+                        let _ = result.send(());
                     }
                 }
-            })
-            .is_ok();
-
-        if !spawned {
-            // 不再 panic：旧实现的 `.expect()` 运行在 UI 线程（apply_config），
-            // panic 会经 wndproc 的 extern "system" 边界直接 abort 整个进程。
-            // 返回一个**已断开**通道的发送端：send 必失败 → 调用方得到
-            // "未入队"（false），而不是误以为保存成功。
-            eprintln!("[config_io] config-writer thread spawn failed");
-            let (tx, dead_rx) = mpsc::channel();
-            drop(dead_rx);
-            return tx;
+            }
+        });
+    match worker {
+        Ok(_) => Some(tx),
+        Err(e) => {
+            probe::degrade(&format!("config_io: config-writer thread spawn failed: {e}"));
+            None
         }
-        notify_tx
-    });
+    }
 }
 
-/// 异步落盘（UI 线程调用）：
-/// 多次快速调用自动合并——写线程只处理最新一次保存。
-/// 返回 `true` = 已成功入队。
-///
-/// ⚠️ 进程退出路径（关窗/隐藏 flush）请用 [`save_config`] 同步落盘保数据。
-pub fn save_config_async(cfg: &Config) -> bool {
+fn backup_files(dir: &std::path::Path, files: &[(String, String)]) -> bool {
+    files.iter().all(|(name, _)| {
+        let original = dir.join(name);
+        match std::fs::copy(&original, dir.join(format!("{name}.bak"))) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !original.exists() => true,
+            Err(e) => {
+                probe::degrade(&format!("config_io: cannot back up {name}: {e}"));
+                false
+            }
+        }
+    })
+}
+
+fn queue_save(files: Vec<(String, String)>, backup: bool) -> Option<mpsc::Receiver<bool>> {
+    let dir = config_dir()?;
+    let writer = WRITER.get_or_init(start_writer).as_ref()?;
+    let (result, receipt) = mpsc::channel();
+    writer.send(WriteRequest::Save { dir, files, backup, result }).ok()?;
+    Some(receipt)
+}
+
+/// Enqueue a save and return the actual disk-write result to the caller.
+pub fn save_config_tracked(cfg: &Config) -> Option<mpsc::Receiver<bool>> {
     if config_degraded() {
-        probe::degrade("config_io: 配置处于降级加载态，异步保存已跳过（避免默认值覆盖设置）");
-        return false;
+        return None;
     }
-    // 第一次调用时启动写线程
-    start_writer_thread();
-
-    // 覆盖 pending（合并去重）
-    {
-        let mut g = writer_pending().lock().unwrap_or_else(|e| e.into_inner());
-        *g = Some(Bundle { files: bundle_for(cfg) });
-    }
-
-    match writer_notify().get() {
-        Some(n) => n.send(()).is_ok(),
-        None => false,
-    }
+    queue_save(bundle_for(cfg), false)
 }
 
-/// 通知写线程退出（进程结束时调用）。
-pub fn shutdown_writer() {
-    writer_shutdown().store(true, Ordering::SeqCst);
-    if let Some(n) = writer_notify().get() {
-        let _ = n.send(());
-    }
+pub fn save_config_async(cfg: &Config) -> bool {
+    save_config_tracked(cfg).is_some()
+}
+
+/// Wait until earlier saves finish before starting a direct disk import.
+fn flush_config_writes() -> bool {
+    let Some(Some(writer)) = WRITER.get() else {
+        return true;
+    };
+    let (done, receipt) = mpsc::channel();
+    writer.send(WriteRequest::Flush(done)).is_ok() && receipt.recv().is_ok()
 }
 
 /// 切换布局：把**旧**布局的几何+偏移+顺序持久化到其文件，
@@ -881,7 +828,9 @@ pub fn switch_layout_in_place(cfg: &mut Config, old: RenderStyle, new: RenderSty
     if let Some(d) = config_dir() {
         // 1) 先把当前（旧）布局数据落盘。审查 411：失败即中止切换 ——
         // 写失败仍继续会静默丢失旧布局的几何/偏移。
-        if !write_file_atomic(&d, layout::file_for(old), &layout::serialize(old, cfg)) {
+        let old_layout = vec![(layout::file_for(old).to_owned(), layout::serialize(old, cfg))];
+        let saved = queue_save(old_layout, false).is_some_and(|result| result.recv().unwrap_or(false));
+        if !saved {
             probe::degrade("config_io: 旧布局保存失败，取消布局切换（旧布局数据未丢）");
             return;
         }
@@ -1136,7 +1085,7 @@ pub fn import_config(text: &str) -> bool {
     };
 
     // 3. 用户确认（短路：第一个拒绝直接退出，不再弹第二个）
-    if !confirm_import(version_too_high) {
+    if !confirm_import(version_too_high) || !flush_config_writes() {
         return false;
     }
 

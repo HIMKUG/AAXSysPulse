@@ -126,8 +126,7 @@ const HTTRANSPARENT: i32 = -1;
 // 说明：边框 resize 的命中码（HTLEFT/HTRIGHT/HT* 等）已全部移除 ——
 // 设置窗口不支持调整大小，见 WM_NCHITTEST 分支的说明。
 
-/// 诊断点击目标：颜色页 CPU 开关（build_pages 中第一个指标 Toggle 的 id）。
-const IDC_DIAG_CPU: i32 = 200;
+
 
 // 定时器
 /// 动画主时钟：所有连续动画（翻页/滚动/悬停/布局）统一由它驱动，
@@ -141,6 +140,8 @@ const STEPPER_TIMER: usize = 14;
 /// 设置页关闭后延迟销毁计时器：隐藏窗口 → 6.5s 无操作才 DestroyWindow。
 /// 用户在 6.5s 内重新打开设置页 → 取消定时器，窗口及所有状态完整保留。
 const DESTROY_TIMER: usize = 15;
+const SAVE_TIMER: usize = 16;
+const SAVE_POLL_MS: u32 = 160;
 /// DESTROY_TIMER 的延时（毫秒）。
 const DESTROY_DELAY_MS: u32 = 6500;
 const STEPPER_REPEAT_MS: u32 = 60;
@@ -495,10 +496,8 @@ pub fn diag_click_cpu() {
 }
 
 /// 窗口隐藏/销毁前的强制落盘（pending 改动不丢）。
-pub fn flush_config(overlay: HWND) {
-    if let Some(cfg) = window::get_config_of(overlay) {
-        let _ = config_io::save_config(&cfg);
-    }
+fn flush_config(overlay: HWND) -> bool {
+    window::get_config_of(overlay).is_some_and(|cfg| config_io::save_config(&cfg))
 }
 
 // ── 窗口创建 ─────────────────────────────────────────────
@@ -1002,6 +1001,15 @@ fn dispatch(ctx: &mut SettingsCtx, action: Action) {
                 ctx.interaction = Interaction::Idle;
             }
         }
+        Action::Toggle(CfgRef::AutoStart) => {
+            if let Some(cfg) = ctx.cfg() {
+                if crate::autostart::apply_user_async(overlay, !cfg.autostart) {
+                    set_status(ctx, crate::i18n::t(cfg.lang, "AutoStartApplying"));
+                } else {
+                    set_status(ctx, crate::i18n::t(cfg.lang, "AutoStartFailed"));
+                }
+            }
+        }
         Action::Toggle(r) => {
             // 业务规则：至少一项指标可见
             if is_metric_toggle(r) {
@@ -1032,17 +1040,8 @@ fn dispatch(ctx: &mut SettingsCtx, action: Action) {
                         CfgRef::ClickThrough => {
                             window::apply_click_through(overlay, cfg.click_through);
                         }
-                        CfgRef::AutoStart => {
-                            // 「开机自启」必须**立刻**落到系统侧：只改内存的话，
-                            // 注册表 Run 项要等下次启动 main.rs 的 apply(cfg.autostart)
-                            // 才写 —— 而那条路径只在程序已被启动时才跑（鸡生蛋），
-                            // 用户开着开关直接重启 = 什么都没发生（"开机自启失效"）。
-                            //
-                            // 必须异步：apply_user 可能弹 UAC 并阻塞至多 60s
-                            // （删计划任务需提权），这里是 UI 线程，同步调用会冻结
-                            // 整个程序。成败由 WM_AUTOSTART_DONE 异步回报。
-                            crate::autostart::apply_user_async(overlay, cfg.autostart);
-                        }
+
+
                         CfgRef::PowerEnabled if !cfg.power_enabled => {
                             // v3「行关即完全停止」：MSR 内核驱动会被卸载，
                             // 本会话重开不热恢复 → 原生弹窗告知重启恢复。
@@ -1167,19 +1166,18 @@ fn apply_config(ctx: &mut SettingsCtx, f: impl FnOnce(&mut aaxsyspulse_core::con
     unsafe {
         let _ = PostMessageW(ctx.overlay, WM_RECONFIG, WPARAM(0), LPARAM(0));
     }
-    // 防抖落盘（P2：异步写盘，UI 线程不再承担磁盘 I/O；saved = 已成功入队）
     let now = ctx.now_ms();
-    let saved = ctx.save.on_change(now) && config_io::save_config_async(&cfg);
-    if saved {
-        ctx.save.on_saved(now);
+    ctx.save.poll_receipt();
+    if ctx.save.on_change(now) {
+        ctx.save.on_submitted(now, config_io::save_config_tracked(&cfg));
     }
+    unsafe { start_timer(find_hwnd(ctx), SAVE_TIMER, SAVE_POLL_MS) };
     // 设置页重绘（重新从 overlay config 读取最新状态）
     invalidate_settings();
     crate::probe::log_lazy(|| {
         format!(
-            "apply_config ok us={} debounce_saved={}",
-            t0.elapsed().as_micros(),
-            saved
+            "apply_config ok us={}",
+            t0.elapsed().as_micros()
         )
     });
     true
@@ -1206,7 +1204,7 @@ fn notify_overlay_reconfig(ctx: &SettingsCtx) {
 }
 
 /// 刷新 settings 窗口。
-fn invalidate_settings() {
+pub(crate) fn invalidate_settings() {
     let hwnd = SETTINGS_HWND.load(Ordering::SeqCst);
     if hwnd != -1 {
         unsafe { let _ = InvalidateRect(HWND(hwnd as *mut _), None, false); }
@@ -1226,15 +1224,13 @@ fn set_status(ctx: &mut SettingsCtx, text: &str) {
     invalidate_settings();
 }
 
-/// 审查 200：防抖窗到点补写 —— 由 ANIM_TIMER 帧循环驱动（paint_d2d 每帧
-/// 调用；`is_due` 只在 pending 且超窗时为真，正常路径零成本）。
+/// 独立保存计时器负责确认回执，并在防抖窗口结束后补写。
 fn flush_due_save(ctx: &mut SettingsCtx) {
-    if !ctx.save.is_due(ctx.now_ms()) {
-        return;
-    }
-    if let Some(cfg) = ctx.cfg() {
-        if config_io::save_config_async(&cfg) {
-            ctx.save.on_saved(ctx.now_ms());
+    ctx.save.poll_receipt();
+    let now = ctx.now_ms();
+    if ctx.save.is_due(now) {
+        if let Some(cfg) = ctx.cfg() {
+            ctx.save.on_submitted(now, config_io::save_config_tracked(&cfg));
         }
     }
 }
@@ -2443,6 +2439,13 @@ unsafe fn on_wm_timer(hwnd: HWND, _msg: u32, wparam: WPARAM, _lparam: LPARAM) ->
             }
             }
             let _ = InvalidateRect(hwnd, None, false);
+            } else if wparam.0 == SAVE_TIMER {
+                if let Some(ctx) = ctx_of(hwnd) {
+                    flush_due_save(ctx);
+                    if !ctx.save.has_pending() {
+                        kill_timer(hwnd, SAVE_TIMER);
+                    }
+                }
             } else if wparam.0 == DESTROY_TIMER {
             // 延迟销毁计时器到期：真正销毁窗口，释放所有 GDI 资源。
             // 窗口销毁时 SettingsCtx 在 WM_DESTROY 中 drop，ctx_of 返回 None。
@@ -2564,27 +2567,24 @@ unsafe fn on_wm_killfocus(hwnd: HWND, _msg: u32, _wparam: WPARAM, _lparam: LPARA
         }
 
 unsafe fn on_wm_diag_click(hwnd: HWND, _msg: u32, _wparam: WPARAM, _lparam: LPARAM) -> LRESULT {
-            if let Some(ctx) = ctx_of(hwnd) {
-            // 切到颜色页（index 2）并模拟点击 CPU 开关（id 200）
-            if let Some((p, idx)) = ctx.pages.iter().enumerate()
-            .find_map(|(p, page)| page.widgets.iter().position(|w| w.id == IDC_DIAG_CPU).map(|idx| (p, idx)))
-            {
-            ctx.page = p;
+    if let Some(ctx) = ctx_of(hwnd) {
+        if let Some(page) = ctx.pages.iter().position(|page| {
+            page.widgets.iter().any(|widget| {
+                widget.kind.cfg() == Some(CfgRef::ShowCpu)
+                    || widget.kind.as_any().downcast_ref::<widget::MetricHeaderWidget>()
+                        .is_some_and(|header| header.on_cfg == CfgRef::ShowCpu)
+            })
+        }) {
+            ctx.page = page;
             ctx.page_anim = None;
-            let cfg_ref = ctx.pages[p].widgets[idx].kind.cfg();
-            if let Some(r) = cfg_ref {
-            dispatch(ctx, Action::Toggle(r));
-            }
-            let _ = InvalidateRect(hwnd, None, false);
-            } else {
-            crate::probe::log("diag_click: CPU widget not found");
-            }
-            }
-            LRESULT(0)
         }
+        dispatch(ctx, Action::Toggle(CfgRef::ShowCpu));
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+    LRESULT(0)
+}
 
-        // 收到 overlay 回复的诊断数据：复制到 ctx 中并请求重绘。
-        unsafe fn on_wm_sampler_diag(hwnd: HWND, _msg: u32, _wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe fn on_wm_sampler_diag(hwnd: HWND, _msg: u32, _wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             if let Some(ctx) = ctx_of(hwnd) {
                 // 接管 overlay 侧 `Arc::into_raw` 移交的所有权（见 window::wndproc 的
                 // WM_GET_SAMPLER_DIAG）。必须 from_raw，否则每个消息漏一份 Arc 强引用。
@@ -2651,9 +2651,10 @@ unsafe fn on_wm_settingchange(hwnd: HWND, _msg: u32, _wparam: WPARAM, _lparam: L
 unsafe fn on_wm_close(hwnd: HWND, _msg: u32, _wparam: WPARAM, _lparam: LPARAM) -> LRESULT {
             // 隐藏前 flush pending 改动（防抖未到期的最后一次变更不丢）
             if let Some(ctx) = ctx_of(hwnd) {
-            if ctx.save.has_pending() {
-            flush_config(ctx.overlay);
-            }
+                ctx.save.poll_receipt();
+                if ctx.save.has_pending() && flush_config(ctx.overlay) {
+                    ctx.save.on_saved(ctx.now_ms());
+                }
             }
             let _ = ShowWindow(hwnd, SW_HIDE);
             // 启动延迟销毁计时器：6.5s 后无人再操作则 DestroyWindow，释放所有资源。
@@ -2667,10 +2668,10 @@ unsafe fn on_wm_close(hwnd: HWND, _msg: u32, _wparam: WPARAM, _lparam: LPARAM) -
 unsafe fn on_wm_destroy(hwnd: HWND, _msg: u32, _wparam: WPARAM, _lparam: LPARAM) -> LRESULT {
             crate::probe::log("settings WM_DESTROY");
             if let Some(ctx) = ctx_of(hwnd) {
-            if ctx.save.has_pending() {
-            crate::probe::log("settings destroy: flushing pending save");
-            flush_config(ctx.overlay);
-            }
+                ctx.save.poll_receipt();
+                if ctx.save.has_pending() {
+                    let _ = flush_config(ctx.overlay);
+                }
             }
             let ptr = GetWindowLongPtrW(hwnd, GWLP_UD) as *mut SettingsCtx;
             if !ptr.is_null() {
@@ -2784,9 +2785,6 @@ fn paint_d2d(hwnd: HWND) -> bool {
         ctx.rebuild_pages();
     }
     ctx.layout_anim_active = moving;
-
-    // 审查 200：防抖窗到点补写（pending 且超窗时才真正落盘）。
-    flush_due_save(ctx);
 
     // 换位滑动弹簧：拖动排序时邻卡从旧位置滑入新槽位（非线性动画）。
     let slide_moving = step_card_slide(ctx, dt);

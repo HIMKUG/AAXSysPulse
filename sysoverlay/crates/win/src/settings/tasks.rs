@@ -19,31 +19,50 @@ pub const SAVE_DEBOUNCE_MS: u64 = 500;
 /// `now_ms` 为任意单调毫秒时钟（进程内用 GetTickCount64 / Instant 均可）。
 #[derive(Debug, Default)]
 pub struct DebouncedSave {
-    /// 上次成功落盘时刻（毫秒）；None = 尚未落过盘（立即允许）。
-    last_save_ms: Option<u64>,
+    /// 上次提交保存的时刻，用于在失败时也限制重试频率。
+    last_attempt_ms: Option<u64>,
     /// 防抖期内是否有未落盘的改动。
     pending: bool,
+    receipt: Option<std::sync::mpsc::Receiver<bool>>,
 }
 
 impl DebouncedSave {
     /// 配置变更时调用：标记 pending，返回「本次是否应当立即写盘」。
     pub fn on_change(&mut self, now_ms: u64) -> bool {
         self.pending = true;
-        match self.last_save_ms {
-            None => true,
-            Some(t) => now_ms.saturating_sub(t) >= SAVE_DEBOUNCE_MS,
+        self.is_due(now_ms)
+    }
+
+    pub fn on_submitted(&mut self, now_ms: u64, receipt: Option<std::sync::mpsc::Receiver<bool>>) {
+        self.last_attempt_ms = Some(now_ms);
+        self.pending = receipt.is_none();
+        self.receipt = receipt;
+    }
+
+    pub fn poll_receipt(&mut self) {
+        use std::sync::mpsc::TryRecvError::Empty;
+
+        if let Some(receipt) = &self.receipt {
+            match receipt.try_recv() {
+                Ok(true) => self.receipt = None,
+                Err(Empty) => {}
+                _ => {
+                    self.receipt = None;
+                    self.pending = true;
+                }
+            }
         }
     }
 
-    /// 写盘成功后调用：记录时刻、清除 pending。
+    /// Called after a synchronous save of the current settings.
     pub fn on_saved(&mut self, now_ms: u64) {
-        self.last_save_ms = Some(now_ms);
+        self.last_attempt_ms = Some(now_ms);
         self.pending = false;
+        self.receipt = None;
     }
 
-    /// 是否有未落盘改动（关窗 flush 用）。
     pub fn has_pending(&self) -> bool {
-        self.pending
+        self.pending || self.receipt.is_some()
     }
 
     /// 防抖窗是否已到点（审查 200：模块本身没有"到点补写"机制 ——
@@ -51,8 +70,9 @@ impl DebouncedSave {
     /// 返回 true 时调用方应读 overlay 当前配置并 `save_config_async`）。
     pub fn is_due(&self, now_ms: u64) -> bool {
         self.pending
+            && self.receipt.is_none()
             && self
-                .last_save_ms
+                .last_attempt_ms
                 .is_none_or(|t| now_ms.saturating_sub(t) >= SAVE_DEBOUNCE_MS)
     }
 }
@@ -119,5 +139,30 @@ mod tests {
         assert!(d.is_due(1000 + SAVE_DEBOUNCE_MS), "到点必须可补写");
         d.on_saved(1000 + SAVE_DEBOUNCE_MS);
         assert!(!d.has_pending() && !d.is_due(1000 + SAVE_DEBOUNCE_MS + 1));
+    }
+
+    #[test]
+    fn write_failure_keeps_the_configuration_pending() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut save = DebouncedSave::default();
+        assert!(save.on_change(0));
+        save.on_submitted(0, Some(rx));
+        tx.send(false).unwrap();
+        save.poll_receipt();
+        assert!(save.has_pending());
+        assert!(!save.is_due(SAVE_DEBOUNCE_MS - 1));
+        assert!(save.is_due(SAVE_DEBOUNCE_MS));
+    }
+
+    #[test]
+    fn completed_write_does_not_clear_a_newer_edit() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut save = DebouncedSave::default();
+        assert!(save.on_change(0));
+        save.on_submitted(0, Some(rx));
+        assert!(!save.on_change(1));
+        tx.send(true).unwrap();
+        save.poll_receipt();
+        assert!(save.is_due(SAVE_DEBOUNCE_MS));
     }
 }

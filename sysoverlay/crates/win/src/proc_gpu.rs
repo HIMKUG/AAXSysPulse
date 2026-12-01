@@ -27,7 +27,8 @@ use aaxsyspulse_core::snapshot::{Metric, Snapshot};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use windows::Win32::Foundation::LUID;
 use windows::Wdk::Graphics::Direct3D::{
-    D3DKMTEnumAdapters2, D3DKMTQueryStatistics, D3DKMT_ADAPTERINFO, D3DKMT_ENUMADAPTERS2,
+    D3DKMTCloseAdapter, D3DKMTEnumAdapters2, D3DKMTQueryStatistics, D3DKMT_ADAPTERINFO,
+    D3DKMT_CLOSEADAPTER, D3DKMT_ENUMADAPTERS2,
     D3DKMT_QUERYSTATISTICS, D3DKMT_QUERYSTATISTICS_QUERY_NODE,
 };
 use windows::Wdk::Graphics::Direct3D::{
@@ -54,10 +55,10 @@ static ENGINE_3D_ONLY: AtomicBool = AtomicBool::new(true);
 /// 范围变化会同时置位拓扑失效：主适配器选择依赖完整拓扑，
 /// 且引擎数变化后 `prev` 长度不再匹配，需重建基线。
 pub fn set_gpu_scope(primary_only: bool, engine_3d_only: bool) {
-    let changed = PRIMARY_ONLY.swap(primary_only, AtomicOrdering::SeqCst) != primary_only
-        || ENGINE_3D_ONLY.swap(engine_3d_only, AtomicOrdering::SeqCst) != engine_3d_only;
-    if changed {
-        TOPO_INVALID.store(true, AtomicOrdering::SeqCst);
+    let primary_changed = PRIMARY_ONLY.swap(primary_only, AtomicOrdering::SeqCst) != primary_only;
+    let engine_changed = ENGINE_3D_ONLY.swap(engine_3d_only, AtomicOrdering::SeqCst) != engine_3d_only;
+    if primary_changed || engine_changed {
+        invalidate_topology();
     }
 }
 
@@ -80,7 +81,14 @@ impl GpuSampler {
         }
     }
 
-    /// Always returns a sampler; first sample probes driver and degrades honestly.
+    pub fn reset_baseline(&mut self) {
+        self.prev = None;
+    }
+
+    pub fn supports_counters(&self) -> bool {
+        self.available
+    }
+
     pub fn available() -> Self {
         Self::new()
     }
@@ -132,6 +140,7 @@ fn enum_topology(probe_on: bool) -> Option<Vec<(LUID, u32)>> {
         let n_adapters = (n.NumAdapters as usize).min(64);
         let mut infos: Vec<D3DKMT_ADAPTERINFO> = Vec::with_capacity(n_adapters);
         infos.resize_with(n_adapters, D3DKMT_ADAPTERINFO::default);
+        n.NumAdapters = n_adapters as u32;
         n.pAdapters = infos.as_mut_ptr();
         let st2 = D3DKMTEnumAdapters2(&mut n);
         if st2.is_err() {
@@ -142,8 +151,16 @@ fn enum_topology(probe_on: bool) -> Option<Vec<(LUID, u32)>> {
             return None;
         }
 
-        let mut topo = Vec::with_capacity(infos.len());
-        for (ai, info) in infos.iter().enumerate() {
+        let returned = infos.len().min(n.NumAdapters as usize);
+        let mut topo = Vec::with_capacity(returned);
+        for (ai, info) in infos.iter().take(returned).enumerate() {
+            // Only the LUID survives enumeration; the returned handle is ours to close.
+            if info.hAdapter != 0 {
+                let status = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: info.hAdapter });
+                if status.is_err() {
+                    probe::log_lazy(|| format!("gpu: close adapter failed nt=0x{:x}", status.0 as u32));
+                }
+            }
             // 引擎数
             let qa = D3DKMT_QUERYSTATISTICS {
                 Type: QUERY_TYPE_ADAPTER,
@@ -265,15 +282,17 @@ impl Sampler for GpuSampler {
         SamplerId::Gpu
     }
 
-    fn sample(&mut self, _prev_snap: Option<&Snapshot>, now_ms: u64, out: &mut Snapshot) -> SampleOutcome {
+    fn sample(&mut self, _prev_snap: Option<&Snapshot>, _now_ms: u64, out: &mut Snapshot) -> SampleOutcome {
+        if TOPO_INVALID.swap(false, AtomicOrdering::SeqCst) {
+            self.available = true;
+            self.topology.clear();
+            self.reset_baseline();
+        }
         if !self.available {
             out.gpu = Metric::Unavailable;
             return SampleOutcome::Skipped;
         }
-        // D1：拓扑失效（显示器变化）则下次重建
-        if TOPO_INVALID.swap(false, AtomicOrdering::SeqCst) {
-            self.topology.clear();
-        }
+
         let probe_on = probe::enabled();
         if self.topology.is_empty() {
             match enum_topology(probe_on) {
@@ -290,6 +309,8 @@ impl Sampler for GpuSampler {
             }
         }
 
+        use windows::Win32::System::SystemInformation::GetTickCount64;
+        let capture_start = unsafe { GetTickCount64() };
         let Some(times) = collect_running_times(
             &self.topology,
             PRIMARY_ONLY.load(AtomicOrdering::SeqCst),
@@ -300,10 +321,14 @@ impl Sampler for GpuSampler {
             return SampleOutcome::Transient;
         };
 
+        let capture_end = unsafe { GetTickCount64() };
+        let now_ms = capture_start + capture_end.saturating_sub(capture_start) / 2;
         let mut pct: Option<f32> = None;
         if let Some((pms, prev)) = &self.prev {
             let dt = now_ms.saturating_sub(*pms);
-            if dt >= MIN_DT_MS && prev.len() == times.len() && !times.is_empty() {
+            if dt >= MIN_DT_MS && prev.len() == times.len()
+                && !times.is_empty() && times.iter().zip(prev).all(|(current, old)| current >= old)
+            {
                 let mut max_pct: f32 = 0.0;
                 for (rt, prt) in times.iter().zip(prev.iter()) {
                     let drt = rt.saturating_sub(*prt);
@@ -322,18 +347,14 @@ impl Sampler for GpuSampler {
             }
         }
 
-        // 审查 069：用独立的"首轮"标记判断 —— 原先在 `self.prev = Some(..)`
-        // 之后判 `self.prev.is_some()` 恒真，times 为空/长度不匹配/dt 过短
-        // 的失败帧全被伪装成 0%。
-        let was_first_round = self.prev.is_none();
         self.prev = Some((now_ms, times));
-
-        if let Some(p) = pct {
-            out.gpu = Metric::Value(p);
-        } else if was_first_round {
-            // 首轮：只有基线，先给 0 避免 UI 一直 `--`
-            out.gpu = Metric::Value(0.0);
+        if let Some(pct) = pct {
+            out.gpu = Metric::Value(pct);
+            return SampleOutcome::Ok;
         }
-        SampleOutcome::Ok
+        out.gpu = Metric::Unavailable;
+        SampleOutcome::Skipped
+
+
     }
 }

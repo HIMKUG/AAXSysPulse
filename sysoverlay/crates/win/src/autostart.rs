@@ -14,7 +14,17 @@
 //!
 //! `state()` 用于把系统**真实**状态读回来核对（仅在配置里记一个 bool 是不够的）。
 
-use windows::core::PCWSTR;
+use windows::core::{BSTR, HRESULT, Interface, PCWSTR, VARIANT};
+use windows::Win32::Foundation::VARIANT_BOOL;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::TaskScheduler::{
+    IExecAction, ILogonTrigger, IRegisteredTask, ITaskDefinition, ITaskFolder, ITaskService,
+    TaskScheduler, TASK_ACTION_EXEC, TASK_CREATE_OR_UPDATE, TASK_INSTANCES_IGNORE_NEW,
+    TASK_LOGON_INTERACTIVE_TOKEN, TASK_LOGON_TYPE, TASK_RUNLEVEL_HIGHEST, TASK_RUNLEVEL_TYPE,
+    TASK_TRIGGER_LOGON,
+};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
@@ -79,7 +89,7 @@ fn command_line() -> Option<String> {
 }
 
 /// `Run` 键里的启动项是否存在。
-fn value_exists() -> bool {
+fn run_command() -> Option<String> {
     unsafe {
         let key_name = to_wide(RUN_KEY);
         let value_name = to_wide(VALUE_NAME);
@@ -92,7 +102,7 @@ fn value_exists() -> bool {
             &mut hkey,
         );
         if open.is_err() {
-            return false;
+            return None;
         }
         // 审查 615：Run 值超长时 512 缓冲会返回 ERROR_MORE_DATA ——
         // 原先被当成"不存在"；改为：不够则按返回 size 扩容重读。
@@ -121,7 +131,9 @@ fn value_exists() -> bool {
             );
         }
         let _ = RegCloseKey(hkey);
-        ret == ERROR_SUCCESS
+        if ret != ERROR_SUCCESS { return None; }
+        let end = data.iter().position(|&unit| unit == 0).unwrap_or(data.len());
+        Some(String::from_utf16_lossy(&data[..end]))
     }
 }
 
@@ -197,8 +209,8 @@ fn clear_approved_flag() -> bool {
 /// 系统侧真实状态（把注册表读回来核对）。
 pub fn state() -> State {
     match mode() {
-        // 计划任务由系统托管，不存在「被用户在启动页禁用」这一档。
         Mode::Task => State::Enabled,
+        Mode::TaskDisabled => State::DisabledByUser,
         Mode::None => State::Absent,
         Mode::Run => match approved_flag() {
             Some(b) if flag_is_disabled(b) => State::DisabledByUser,
@@ -214,15 +226,20 @@ pub enum Mode {
     None,
     /// 计划任务（**推荐**：登录触发 + 最高权限 + 延迟启动）。
     Task,
+    /// 计划任务仍在，但用户已把它禁用。
+    TaskDisabled,
     /// 注册表 `Run` 项（退化方案：无管理员权限，登录时不会提权）。
     Run,
 }
 
 /// 当前自启用的是哪种机制。
 pub fn mode() -> Mode {
-    if task_exists() {
+    let task = exe_path().map_or(TaskRegistration::Unknown, |exe| registration(&exe));
+    if task == TaskRegistration::Disabled {
+        Mode::TaskDisabled
+    } else if matches!(task, TaskRegistration::Ready | TaskRegistration::Outdated) {
         Mode::Task
-    } else if value_exists() {
+    } else if run_command().is_some() {
         Mode::Run
     } else {
         Mode::None
@@ -231,7 +248,7 @@ pub fn mode() -> Mode {
 
 /// 系统里是否已注册自启（任一机制）。
 pub fn current() -> bool {
-    !matches!(mode(), Mode::None)
+    state_as_switch(state())
 }
 
 /// 把系统状态折算成「开关应该显示成什么」（**纯函数**，便于单测）。
@@ -258,69 +275,250 @@ pub fn state_as_switch(s: State) -> bool {
 
 /// 计划任务名 —— 契约常量，卸载侧删的是同一个名字（3.1.14 / P1-22）。
 const TASK_NAME: &str = aaxsyspulse_core::contract::TASK_NAME;
-/// 登录后延迟启动，错开登录高峰（格式 `HHHH:MM`）。
-const TASK_DELAY: &str = "0000:30";
-/// 提权辅助进程参数：创建 / 删除计划任务后立即退出。
+const TASK_DELAY: &str = "PT30S";
+
 pub const ARG_TASK_CREATE: &str = "--auto-task-create";
 pub const ARG_TASK_REMOVE: &str = "--auto-task-remove";
 
-/// `schtasks.exe` 绝对路径（不依赖 PATH）。
-fn schtasks_path() -> String {
-    // 审查 616：SystemRoot 缺失时用 GetWindowsDirectoryW 而非硬编码 C:\Windows
-    // （非 C 盘系统盘上 schtasks 会静默失效）。
-    let mut buf = [0u16; 260];
-    let len = unsafe { windows::Win32::System::SystemInformation::GetWindowsDirectoryW(Some(&mut buf)) };
-    let root = if len == 0 {
-        std::env::var_os("SystemRoot")
-            .map(|v| v.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "C:\\Windows".to_string())
-    } else {
-        String::from_utf16_lossy(&buf[..len as usize])
-    };
-    format!("{root}\\System32\\schtasks.exe")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskRegistration {
+    Missing,
+    Foreign,
+    Disabled,
+    Outdated,
+    Ready,
+    Unknown,
 }
 
-/// 执行 `schtasks` 并返回是否成功（退出码 0）。无法启动进程 = false。
-fn run_schtasks(args: &[&str]) -> bool {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    match std::process::Command::new(schtasks_path())
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-    {
-        Ok(st) => st.success(),
-        Err(_) => false,
+impl TaskRegistration {
+    fn belongs_to_user(self) -> bool {
+        matches!(self, Self::Disabled | Self::Outdated | Self::Ready)
     }
 }
 
-/// 计划任务是否已注册。
-pub fn task_exists() -> bool {
-    run_schtasks(&["/Query", "/TN", TASK_NAME])
+struct ComApartment;
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
 }
 
-/// 创建（或覆盖）计划任务：登录触发 + 最高权限 + 延迟 30s。
-///
-/// `/TR` 的值是 `"<exe>" --autostart`，交给 `std::process::Command` 做引号转义
-/// （路径含空格必须带引号，否则 schtasks 会把路径截断到第一个空格）。
+fn with_scheduler<T>(
+    action: impl FnOnce(&ITaskService, &ITaskFolder) -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let _apartment = ComApartment;
+        let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+        let empty = VARIANT::default();
+        service.Connect(&empty, &empty, &empty, &empty)?;
+        let folder = service.GetFolder(&BSTR::from("\\"))?;
+        action(&service, &folder)
+    }
+}
+
+fn current_sid(service: &ITaskService) -> windows::core::Result<String> {
+    let (user, domain) = unsafe { (service.ConnectedUser()?, service.ConnectedDomain()?) };
+    let account = if domain.is_empty() { user.to_string() } else { format!("{domain}\\{user}") };
+    resolve_sid(&account)
+}
+
+fn resolve_sid(account: &str) -> windows::core::Result<String> {
+    if account.starts_with("S-1-") {
+        return Ok(account.to_owned());
+    }
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{LookupAccountNameW, PSID, SID_NAME_USE};
+
+    let account = to_wide(account);
+    let mut sid = [0u32; 32];
+    let mut sid_size = std::mem::size_of_val(&sid) as u32;
+    let mut domain = [0u16; 256];
+    let mut domain_size = domain.len() as u32;
+    let mut name_use = SID_NAME_USE::default();
+    let ptr = PSID(sid.as_mut_ptr().cast());
+    let mut text = PWSTR::null();
+    unsafe {
+        LookupAccountNameW(
+            None, PCWSTR(account.as_ptr()), ptr, &mut sid_size, PWSTR(domain.as_mut_ptr()),
+            &mut domain_size, &mut name_use,
+        )?;
+        ConvertSidToStringSidW(ptr, &mut text)?;
+        let result = text.to_string();
+        let _ = LocalFree(HLOCAL(text.0.cast()));
+        Ok(result?)
+    }
+}
+
+fn task_or_missing(folder: &ITaskFolder) -> windows::core::Result<Option<IRegisteredTask>> {
+    match unsafe { folder.GetTask(&BSTR::from(TASK_NAME)) } {
+        Ok(task) => Ok(Some(task)),
+        Err(err) if err.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn task_owner(definition: &ITaskDefinition) -> windows::core::Result<String> {
+    let mut owner = BSTR::new();
+    unsafe { definition.Principal()?.UserId(&mut owner)? };
+    resolve_sid(&owner.to_string())
+}
+
+fn inspect_task(
+    service: &ITaskService, folder: &ITaskFolder, exe: &str,
+) -> windows::core::Result<TaskRegistration> {
+    let Some(task) = task_or_missing(folder)? else { return Ok(TaskRegistration::Missing) };
+    let sid = current_sid(service)?;
+    unsafe {
+        let definition = task.Definition()?;
+        if !task_owner(&definition)?.eq_ignore_ascii_case(&sid) {
+            return Ok(TaskRegistration::Foreign);
+        }
+        if !task.Enabled()?.as_bool() {
+            return Ok(TaskRegistration::Disabled);
+        }
+
+        let settings = definition.Settings()?;
+        let mut on_battery = VARIANT_BOOL::default();
+        let mut stop_on_battery = VARIANT_BOOL::default();
+        let mut limit = BSTR::new();
+        settings.DisallowStartIfOnBatteries(&mut on_battery)?;
+        settings.StopIfGoingOnBatteries(&mut stop_on_battery)?;
+        settings.ExecutionTimeLimit(&mut limit)?;
+
+        let actions = definition.Actions()?;
+        let mut action_count = 0;
+        actions.Count(&mut action_count)?;
+        let triggers = definition.Triggers()?;
+        let mut trigger_count = 0;
+        triggers.Count(&mut trigger_count)?;
+        let principal = definition.Principal()?;
+        let mut logon_type = TASK_LOGON_TYPE::default();
+        let mut run_level = TASK_RUNLEVEL_TYPE::default();
+        principal.LogonType(&mut logon_type)?;
+        principal.RunLevel(&mut run_level)?;
+        if action_count != 1 || trigger_count != 1 || on_battery.as_bool() || stop_on_battery.as_bool()
+            || limit.to_string() != "PT0S" || logon_type != TASK_LOGON_INTERACTIVE_TOKEN
+            || run_level != TASK_RUNLEVEL_HIGHEST
+        {
+            return Ok(TaskRegistration::Outdated);
+        }
+
+        let Ok(action) = actions.get_Item(1)?.cast::<IExecAction>() else {
+            return Ok(TaskRegistration::Outdated);
+        };
+        let Ok(trigger) = triggers.get_Item(1)?.cast::<ILogonTrigger>() else {
+            return Ok(TaskRegistration::Outdated);
+        };
+        let mut enabled = VARIANT_BOOL::default();
+        let mut trigger_user = BSTR::new();
+        trigger.Enabled(&mut enabled)?;
+        trigger.UserId(&mut trigger_user)?;
+        let mut path = BSTR::new();
+        let mut args = BSTR::new();
+        action.Path(&mut path)?;
+        action.Arguments(&mut args)?;
+        let same_trigger = !trigger_user.is_empty()
+            && resolve_sid(&trigger_user.to_string())?.eq_ignore_ascii_case(&sid);
+        let ready = enabled.as_bool() && same_trigger
+            && path.to_string().trim_matches('"').eq_ignore_ascii_case(exe)
+            && args.to_string().trim() == AUTOSTART_FLAG;
+        Ok(if ready { TaskRegistration::Ready } else { TaskRegistration::Outdated })
+    }
+}
+
+fn registration(exe: &str) -> TaskRegistration {
+    match with_scheduler(|service, folder| inspect_task(service, folder, exe)) {
+        Ok(state) => state,
+        Err(err) => {
+            crate::probe::log_lazy(|| format!("autostart: cannot inspect scheduled task: {}", err.code()));
+            TaskRegistration::Unknown
+        }
+    }
+}
+
+unsafe fn task_definition(
+    service: &ITaskService, exe: &str, sid: &str,
+) -> windows::core::Result<ITaskDefinition> {
+    let task = service.NewTask(0)?;
+    let sid = BSTR::from(sid);
+    let principal = task.Principal()?;
+    principal.SetUserId(&sid)?;
+    principal.SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)?;
+    principal.SetRunLevel(TASK_RUNLEVEL_HIGHEST)?;
+
+    let trigger: ILogonTrigger = task.Triggers()?.Create(TASK_TRIGGER_LOGON)?.cast()?;
+    trigger.SetUserId(&sid)?;
+    trigger.SetEnabled(VARIANT_BOOL(-1))?;
+    trigger.SetDelay(&BSTR::from(TASK_DELAY))?;
+
+    let settings = task.Settings()?;
+    settings.SetDisallowStartIfOnBatteries(VARIANT_BOOL(0))?;
+    settings.SetStopIfGoingOnBatteries(VARIANT_BOOL(0))?;
+    settings.SetRunOnlyIfIdle(VARIANT_BOOL(0))?;
+    settings.SetStartWhenAvailable(VARIANT_BOOL(-1))?;
+    settings.SetExecutionTimeLimit(&BSTR::from("PT0S"))?;
+    settings.SetMultipleInstances(TASK_INSTANCES_IGNORE_NEW)?;
+
+    let action: IExecAction = task.Actions()?.Create(TASK_ACTION_EXEC)?.cast()?;
+    action.SetPath(&BSTR::from(exe))?;
+    action.SetArguments(&BSTR::from(AUTOSTART_FLAG))?;
+    if let Some(dir) = std::path::Path::new(exe).parent() {
+        action.SetWorkingDirectory(&BSTR::from(dir.to_string_lossy().as_ref()))?;
+    }
+    Ok(task)
+}
+
+/// A logon task can run an elevated overlay only in its owner's interactive session.
 pub fn create_task() -> bool {
     let Some(exe) = exe_path() else { return false };
-    let tr = format!("\"{exe}\" {AUTOSTART_FLAG}");
-    run_schtasks(&[
-        "/Create", "/TN", TASK_NAME, "/TR", &tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/DELAY",
-        TASK_DELAY, "/F",
-    ])
+    if !crate::elevate::is_admin() {
+        return false;
+    }
+    let result = with_scheduler(|service, folder| {
+        let sid = current_sid(service)?;
+        unsafe {
+            if let Some(existing) = task_or_missing(folder)? {
+                if !task_owner(&existing.Definition()?)?.eq_ignore_ascii_case(&sid) {
+                    return Ok(false);
+                }
+            }
+            let user = VARIANT::from(BSTR::from(sid.as_str()));
+            let empty = VARIANT::default();
+            folder.RegisterTaskDefinition(
+                &BSTR::from(TASK_NAME), &task_definition(service, &exe, &sid)?,
+                TASK_CREATE_OR_UPDATE.0, &user, &empty, TASK_LOGON_INTERACTIVE_TOKEN, &empty,
+            )?;
+            Ok(inspect_task(service, folder, &exe)? == TaskRegistration::Ready)
+        }
+    });
+    match result {
+        Ok(ready) => ready,
+        Err(err) => {
+            crate::probe::log_lazy(|| format!("autostart: task registration failed: {}", err.code()));
+            false
+        }
+    }
 }
 
-/// 删除计划任务（不存在 = 成功）。
+pub fn task_exists() -> bool {
+    exe_path().is_some_and(|exe| registration(&exe).belongs_to_user())
+}
+
 pub fn delete_task() -> bool {
-    if !task_exists() {
-        return true;
-    }
-    run_schtasks(&["/Delete", "/TN", TASK_NAME, "/F"])
+    with_scheduler(|service, folder| {
+        let Some(task) = task_or_missing(folder)? else { return Ok(true) };
+        unsafe {
+            if !task_owner(&task.Definition()?)?.eq_ignore_ascii_case(&current_sid(service)?) {
+                return Ok(true);
+            }
+            folder.DeleteTask(&BSTR::from(TASK_NAME), 0)?;
+        }
+        Ok(task_or_missing(folder)?.is_none())
+    }).unwrap_or(false)
 }
 
 /// 起一个**提权**的自身进程执行计划任务操作，等待其退出码。
@@ -365,134 +563,129 @@ pub fn task_op_elevated(arg: &str) -> bool {
     }
 }
 
-/// 开启自启。
-///
-/// 优先用**计划任务**（登录触发 + `/RL HIGHEST` 最高权限 + 延迟 30s）——
-/// 这样登录时不会弹 UAC，功耗监控直接可用。创建任务需要管理员：
-/// - 当前已提权 → 建任务，并清掉 `Run` 项（避免两处都启动）；
-/// - 未提权（或建任务失败）→ 退回 `Run` 项。
-///
-/// `clear_approved`：是否顺带解除「任务管理器 → 启动」里的禁用标记。
-/// 只有用户**主动开启**时才传 true；启动时的幂等同步不覆盖用户的系统级选择。
-fn enable(clear_approved: bool) -> bool {
-    if crate::elevate::is_admin() && create_task() {
-        let _ = delete();
-        let _ = clear_approved_flag();
-        crate::probe::log("autostart: enabled via Task Scheduler (highest privileges)");
+fn enable(explicit: bool) -> bool {
+    let Some(exe) = exe_path() else { return false };
+    let task = registration(&exe);
+    let disabled_run = run_command().is_some() && approved_flag().is_some_and(flag_is_disabled);
+
+    // Passive repair respects choices made in Task Scheduler or Startup Apps.
+    if !explicit && (task == TaskRegistration::Disabled || disabled_run) {
         return true;
     }
-    // 退回 Run 项：无管理员权限时登录不自启提权，但不弹任何授权框。
-    let Some(cmd) = command_line() else { return false };
-    if !write_value(&cmd) {
+    let use_task = task == TaskRegistration::Ready
+        || (!matches!(task, TaskRegistration::Foreign | TaskRegistration::Unknown) && create_task());
+    if use_task {
+        // The task has been verified before withdrawing the backup route.
+        if !delete() {
+            crate::probe::degrade("autostart: verified task exists but duplicate Run entry could not be removed");
+        }
+        crate::probe::log("autostart: using the verified logon task");
+        return true;
+    }
+
+    let Some(command) = command_line() else { return false };
+    if run_command().as_deref() != Some(command.as_str()) && !write_value(&command) {
         return false;
     }
-    if clear_approved {
-        let _ = clear_approved_flag();
+    if explicit && approved_flag().is_some_and(flag_is_disabled) && !clear_approved_flag() {
+        return false;
     }
-    crate::probe::log("autostart: enabled via HKCU\\Run (no elevation at logon)");
-    true
+    let registered = run_command().as_deref() == Some(command.as_str())
+        && !approved_flag().is_some_and(flag_is_disabled);
+    if registered {
+        crate::probe::log("autostart: using the verified per-user Run entry");
+    }
+    registered
 }
 
-/// 关闭自启：**两处一起清**（计划任务 + `Run` 项 + 禁用标记）。
-///
-/// 任务已存在而当前未提权时，起一个提权辅助进程去删（会弹一次 UAC）——
-/// 删不掉就如实返回 false，由调用方回滚开关，绝不留下"显示已关、其实还在自启"。
-fn disable() -> bool {
-    let task_gone = if task_exists() {
-        if crate::elevate::is_admin() {
-            delete_task()
-        } else {
-            crate::probe::log("autostart: task exists but not elevated -> request elevated removal");
-            task_op_elevated(ARG_TASK_REMOVE)
-        }
-    } else {
-        true
+fn disable(allow_elevation: bool) -> bool {
+    let state = exe_path().map_or(TaskRegistration::Unknown, |exe| registration(&exe));
+    let task_gone = match state {
+        TaskRegistration::Missing | TaskRegistration::Foreign => true,
+        TaskRegistration::Unknown => false,
+        _ if crate::elevate::is_admin() => delete_task(),
+        _ if allow_elevation => task_op_elevated(ARG_TASK_REMOVE) && !task_exists(),
+        _ => false,
     };
-    // 审查 618：delete 与 clear_approved_flag 各自执行 —— `&&` 短路会让
-    // delete 失败时禁用标记不被清，下次开启仍被系统挡。
-    let run_gone = delete();
-    let approved_gone = clear_approved_flag();
-    task_gone && run_gone && approved_gone
-}
-
-/// 同步自启状态（**幂等，启动时调用**）。
-///
-/// - `enabled = true`：按当前 exe 路径重写启动项 —— 自动修复用户移动 /
-///   重命名 / 升级后失效的旧路径。
-/// - `enabled = false`：清掉计划任务 + `Run` 项 + 禁用标记。
-///
-/// **不覆盖**用户在「任务管理器 → 启动」里的禁用选择（那是用户的显式意图，
-/// 每启动一次就强行改回来会变成流氓行为）。需要解除时用 [`apply_user`]。
-pub fn apply(enabled: bool) -> bool {
-    if enabled {
-        enable(false)
-    } else {
-        disable()
+    // Preserve a working Run entry if the other removal was refused.
+    if !task_gone || !delete() {
+        return false;
     }
+    let _ = clear_approved_flag();
+    run_command().is_none()
 }
 
-/// 用户在**应用内显式切换**开关时调用（在 [`apply`] 基础上解除系统禁用标记）。
+static APPLY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static USER_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Reconcile the saved preference with both registration paths. This is passive:
+/// it never clears a system-level disable and never requests elevation.
+pub fn apply_startup_async(enabled: bool, at_logon: bool) {
+    std::thread::spawn(move || {
+        let _guard = APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 若用户先提交设置操作，启动时读取的旧值已经过期。
+        if USER_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        // 启动同步不弹 UAC：需要提权的移除只发生在用户手动关闭开关时。
+        let ok = if enabled { enable(false) } else { disable(false) };
+        crate::probe::log(&format!("autostart: startup sync want={enabled} ok={ok} at_logon={at_logon}"));
+    });
+}
+
+/// 用户在应用内显式切换时，允许解除系统禁用标记或提权移除任务。
 pub fn apply_user(enabled: bool) -> bool {
     if enabled {
         enable(true)
     } else {
-        disable()
+        disable(true)
     }
 }
 
-/// 设置面板「开机自启」开关的**异步**应用入口（**UI 线程安全**）。
-///
-/// # 为什么必须异步
-///
-/// [`apply_user`] 是阻塞的，且最坏会弹 UAC 并 [`WaitForSingleObject`] 60s
-/// （删计划任务需要提权）。设置开关跑在 **UI 线程**上（`settings` 的
-/// `Action::Toggle` → `apply_config` → [`CfgRef::set`]），同步调用会让整个
-/// 程序（悬浮窗 + 设置窗）无响应最长一分钟 —— 那比"自启没写成功"严重得多。
-///
-/// # 契约
-///
-/// - 立即返回，绝不阻塞 UI 线程；
-/// - 开关值（`cfg.autostart`）**照旧由调用方同步写入**（纯内存，见
-///   [`crate::settings::cfg_ref`]），因此 UI 立刻回显、落盘不受影响；
-/// - 系统侧结果通过 [`WM_AUTOSTART_DONE`] 异步回报 UI 线程：
-///   `WPARAM` = 请求值（1/0），`LPARAM` = 是否成功；
-/// - 失败时调用方**按系统真实状态回滚开关**并提示，绝不留下"显示已开、其实没开"。
-///
-/// 用后台线程 + [`PostMessageW`] 回报，而不是 `Send` 句柄：与本模块既有的
-/// 提权辅助进程（[`ARG_TASK_CREATE`] / [`ARG_TASK_REMOVE`]）同一套模式。
-pub fn apply_user_async(hwnd: windows::Win32::Foundation::HWND, enabled: bool) {
-    // HWND 不是 Send（裸指针不保证线程安全）→ 跨线程只传地址，线程内重建。
-    // 与 main.rs 采样线程传 hwnd 的做法一致。
-    // 审查 619：单飞去重 —— 快速连点开关会并发跑多个 apply_user
-    // （各自弹 UAC / 改注册表互相覆盖）；进行中再次请求则记日志后忽略
-    // （开关的最终态由下一次点击重新触发，不会丢）。
-    static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if IN_FLIGHT.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        crate::probe::log("autostart: apply_user_async ignored (previous request in flight)");
-        return;
+static USER_REQUEST_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static USER_RESULT: std::sync::Mutex<Option<(bool, bool)>> = std::sync::Mutex::new(None);
+
+/// Keep the saved preference unchanged until the worker confirms the OS operation.
+pub fn apply_user_async(hwnd: windows::Win32::Foundation::HWND, enabled: bool) -> bool {
+    use std::sync::atomic::Ordering;
+    if USER_REQUEST_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return false;
     }
-    let hwnd_addr = hwnd.0 as usize;
-    std::thread::spawn(move || {
-        let ok = apply_user(enabled);
-        IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
-        crate::probe::log(&format!(
-            "autostart: async apply_user({enabled}) ok={ok} mode={:?} os_state={:?}",
-            mode(),
-            state()
-        ));
-        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    USER_REQUESTED.store(true, Ordering::Release);
+    let hwnd_addr = hwnd.0 as isize;
+    let worker = std::thread::Builder::new().name("autostart".into()).spawn(move || {
+        let ok = {
+            let _guard = APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            apply_user(enabled)
+        };
+        crate::probe::log_lazy(|| format!("autostart: request enabled={enabled} confirmed={ok}"));
+        *USER_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some((enabled, ok));
         use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-        let hwnd = HWND(hwnd_addr as *mut _);
-        // 投递失败（窗口已销毁）无副作用可做：进程正在退出，系统侧状态已写完。
-        let _ = unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+        let posted = unsafe {
             PostMessageW(
-                hwnd,
-                aaxsyspulse_core::contract::WM_AUTOSTART_DONE,
-                WPARAM(enabled as usize),
-                LPARAM(ok as isize),
+                HWND(hwnd_addr as *mut _), aaxsyspulse_core::contract::WM_AUTOSTART_DONE,
+                WPARAM(enabled as usize), LPARAM(ok as isize),
             )
         };
+        if posted.is_err() {
+            let _ = take_user_result();
+        }
     });
+    if worker.is_err() {
+        USER_REQUEST_IN_FLIGHT.store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
+
+pub(crate) fn take_user_result() -> Option<(bool, bool)> {
+    let result = USER_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if result.is_some() {
+        USER_REQUEST_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+    result
 }
 
 /// 写入 `Run` 项。
@@ -538,8 +731,7 @@ fn delete() -> bool {
             &mut hkey,
         );
         if open.is_err() {
-            // 键不存在 = 已删除 = 成功
-            return true;
+            return open == ERROR_FILE_NOT_FOUND;
         }
         let ret = RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr()));
         let _ = RegCloseKey(hkey);
@@ -559,6 +751,44 @@ mod tests {
         assert!(flag_is_disabled(0x03));
         assert!(flag_is_disabled(0x07));
         assert!(!flag_is_disabled(0x00));
+    }
+
+    #[test]
+    fn foreign_and_missing_tasks_are_never_deleted_as_ours() {
+        assert!(TaskRegistration::Ready.belongs_to_user());
+        assert!(TaskRegistration::Outdated.belongs_to_user());
+        assert!(TaskRegistration::Disabled.belongs_to_user());
+        assert!(!TaskRegistration::Foreign.belongs_to_user());
+        assert!(!TaskRegistration::Missing.belongs_to_user());
+        assert!(!TaskRegistration::Unknown.belongs_to_user());
+    }
+
+    #[test]
+    fn disabled_registrations_still_show_an_enabled_preference() {
+        assert!(state_as_switch(State::Enabled));
+        assert!(state_as_switch(State::DisabledByUser));
+        assert!(!state_as_switch(State::Absent));
+    }
+
+    #[test]
+    fn generated_logon_task_is_interactive_and_battery_safe() {
+        let xml = with_scheduler(|service, _| {
+            let Some(exe) = exe_path() else {
+                return Err(windows::core::Error::from_hresult(HRESULT::from_win32(1)));
+            };
+            let sid = current_sid(service)?;
+            let task = unsafe { task_definition(service, &exe, &sid)? };
+            let mut xml = BSTR::new();
+            unsafe { task.XmlText(&mut xml)? };
+            Ok(xml.to_string())
+        })
+        .expect("task definition XML");
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains(AUTOSTART_FLAG));
     }
 
     #[test]

@@ -263,6 +263,8 @@ impl Sampler for NetSampler {
             self.enum_cache(now_ms);
         }
 
+        use windows::Win32::System::SystemInformation::GetTickCount64;
+        let capture_start = unsafe { GetTickCount64() };
         let mut sum_in: u64 = 0;
         let mut sum_out: u64 = 0;
         let mut kept: usize = 0;
@@ -299,6 +301,8 @@ impl Sampler for NetSampler {
             self.nic_cache.clear();
         }
 
+        let capture_end = unsafe { GetTickCount64() };
+        let now_ms = capture_start + capture_end.saturating_sub(capture_start) / 2;
         let mut rx_bps: u64 = 0;
         let mut tx_bps: u64 = 0;
         let mut counter_reset = false;

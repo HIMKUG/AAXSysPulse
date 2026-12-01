@@ -566,7 +566,7 @@ impl MsrPower {
     }
 
     /// 读取一轮 CPU 封装功耗（瓦 = PKG+DRAM 能量差窗口平均）。驱动缺失返回 None。
-    pub fn sample(&mut self, now_ms: u64) -> Option<f32> {
+    pub fn sample(&mut self, now_ms: u64, interval_ms: u64) -> Option<f32> {
         if !self.ready {
             self.init()?;
             self.ready = true;
@@ -633,7 +633,6 @@ impl MsrPower {
         // 几何筛（单周期窗口 + 回绕上限）→ core::power 物理钳制。
         // 窗口上界必须按**当前生效的功耗间隔**推导（2.1.4）：`power_interval_ms`
         // 允许到 60 s，写死的 5 s 上界会把大间隔下的每一帧都判为非法。
-        let interval_ms = crate::window::schedule_cfg().3 as u64;
         if pkg_delta < WRAP_LIMIT_RAW && dram_delta < WRAP_LIMIT_RAW {
             let delta_j = (pkg_delta + dram_delta) as f64 * self.unit_j as f64;
             if let Some(w) = watts_from_energy_delta(delta_j, dt_ms, interval_ms) {
@@ -718,10 +717,15 @@ pub struct MsrFrame {
 /// 连续超时多少次后放弃本会话的功耗采样。
 const MSR_TIMEOUT_GIVEUP: u32 = 3;
 
-fn msr_worker(req: std::sync::mpsc::Receiver<u64>, reply: std::sync::mpsc::Sender<MsrFrame>) {
+struct MsrRequest {
+    now_ms: u64,
+    interval_ms: u64,
+}
+
+fn msr_worker(req: std::sync::mpsc::Receiver<MsrRequest>, reply: std::sync::mpsc::Sender<MsrFrame>) {
     let mut msr = MsrPower::new();
-    while let Ok(now_ms) = req.recv() {
-        let watts = msr.sample(now_ms);
+    while let Ok(MsrRequest { now_ms, interval_ms }) = req.recv() {
+        let watts = msr.sample(now_ms, interval_ms);
         if reply
             .send(MsrFrame {
                 watts,
@@ -736,7 +740,7 @@ fn msr_worker(req: std::sync::mpsc::Receiver<u64>, reply: std::sync::mpsc::Sende
 
 /// `MsrPower` 的超时隔离外壳，供采样线程持有。
 pub struct MsrPowerAsync {
-    req_tx: Option<std::sync::mpsc::Sender<u64>>,
+    req_tx: Option<std::sync::mpsc::Sender<MsrRequest>>,
     reply_rx: Option<std::sync::mpsc::Receiver<MsrFrame>>,
     /// 上一次请求还没回来（工作线程仍在设备调用里）。
     in_flight: bool,
@@ -765,7 +769,7 @@ impl MsrPowerAsync {
     /// 调用方按既有语义把功耗行置 `Unavailable`。
     ///
     /// 本函数**不会阻塞超过 `timeout_ms`**。
-    pub fn sample(&mut self, now_ms: u64, timeout_ms: u64) -> Option<MsrFrame> {
+    pub fn sample(&mut self, now_ms: u64, interval_ms: u64, timeout_ms: u64) -> Option<MsrFrame> {
         use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
         if self.disabled {
             return None;
@@ -794,7 +798,7 @@ impl MsrPowerAsync {
             (Some(tx), Some(rx)) => {
                 // 丢弃任何迟到的回包：只接受本次请求的结果，避免把上一轮的旧窗口当成新值。
                 while rx.try_recv().is_ok() {}
-                if tx.send(now_ms).is_err() {
+                if tx.send(MsrRequest { now_ms, interval_ms }).is_err() {
                     Err(RecvTimeoutError::Disconnected)
                 } else {
                     rx.recv_timeout(std::time::Duration::from_millis(timeout_ms.max(1)))
@@ -827,7 +831,7 @@ impl MsrPowerAsync {
     }
 
     fn spawn_worker(&mut self) {
-        let (req_tx, req_rx) = std::sync::mpsc::channel::<u64>();
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<MsrRequest>();
         let (reply_tx, reply_rx) = std::sync::mpsc::channel::<MsrFrame>();
         let spawned = std::thread::Builder::new()
             .name("msr-power".into())

@@ -32,7 +32,7 @@ pub struct Snapshot {
     /// 默认 `Unavailable`：功耗是可选附加组件（v2 决策「驱动边界」），
     /// 驱动没装时主程序**不会**因此降级，这一行直接隐藏。
     pub power: Metric<f32>,
-    /// 综合占用（Util，%）。由 CPU/内存/GPU 占用率经排队论闭式解聚合而成，
+    /// 综合占用（Util，%）：区间平均 CPU/GPU 占用率和当前内存压力的均方根。
     /// 详见 [`crate::composite`]。
     pub util: Metric<f32>,
     /// Util 是否为**降级值**：≥1 个数据源缺失时按剩余源重归一化计算。

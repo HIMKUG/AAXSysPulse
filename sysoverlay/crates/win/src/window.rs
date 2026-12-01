@@ -16,7 +16,7 @@ use crate::Config;
 use crate::Snapshot;
 use aaxsyspulse_core::sampler::SamplerDiag;
 use arc_swap::ArcSwap;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -80,11 +80,21 @@ fn is_foreground_fullscreen() -> bool {
         }
 
         // 方法二：前台窗口矩形 vs 整个显示器矩形（备选：无边框全屏）
-        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, GWL_STYLE, WS_CAPTION};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowRect, GWL_STYLE, WS_CAPTION,
+        };
         use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST, GetMonitorInfoW};
 
         let fg_hwnd = GetForegroundWindow();
-        if fg_hwnd.is_invalid() {
+        if fg_hwnd.is_invalid() || fg_hwnd == GetShellWindow() {
+            return false;
+        }
+
+        // 启动时 Explorer 的桌面宿主也可能成为前台窗口并覆盖整屏。
+        let mut class = [0u16; 16];
+        let len = GetClassNameW(fg_hwnd, &mut class) as usize;
+        let class_name = String::from_utf16_lossy(&class[..len]);
+        if class_name == "WorkerW" || class_name == "Progman" {
             return false;
         }
 
@@ -152,45 +162,6 @@ fn is_foreground_fullscreen() -> bool {
     }
 }
 
-// ── 悬浮窗显隐状态标记文件（供二次启动时判断）───────────────────────────────
-const OVERLAY_STATE_FILE: &str = "overlay_hidden.dat";
-
-fn overlay_state_dir() -> std::path::PathBuf {
-    // 安装目录名是契约常量：引导卸载时删的正是这个目录（3.1.14 / P1-22）。
-    // 审查 354：var_os + PathBuf —— `var()` 要求 UTF-8，非 UTF-8 的
-    // LOCALAPPDATA 会回落 "."，把标记写进工作目录。
-    std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(aaxsyspulse_core::contract::INSTALL_DIR_NAME)
-}
-
-fn overlay_state_path() -> std::path::PathBuf {
-    overlay_state_dir().join(OVERLAY_STATE_FILE)
-}
-
-/// 标记悬浮窗已隐藏（二次启动时应显示）；不存在则视为已显示。
-fn mark_overlay_hidden(hidden: bool) {
-    let path = overlay_state_path();
-    if hidden {
-        // 确保目录存在
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, b"1");
-    } else if let Err(e) = std::fs::remove_file(&path) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            // 审查 355：删除失败留 probe —— 残留标记会让下次启动误判隐藏。
-            crate::probe::log(&format!("overlay: clear hidden marker failed: {e}"));
-        }
-    }
-}
-
-/// 读取悬浮窗隐藏标记：存在=隐藏，不存在/读失败=显示。
-fn is_overlay_hidden() -> bool {
-    overlay_state_path().is_file()
-}
-
 /// Per-window mutable state, stored in GWLP_USERDATA.
 struct ThreadState {
     cfg: Config,
@@ -205,6 +176,7 @@ struct ThreadState {
     resize_mode: bool,
     /// 鼠标是否在窗口内（hover 模式点亮用）。
     hovered: bool,
+    tray_registered: bool,
     /// 缓存的窗口像素尺寸（P1-10）：尺寸变化（WM_SIZE/WM_DISPLAYCHANGE）时更新，
     /// 渲染每帧读缓存而非跨进程 `GetWindowRect`。0 表示尚未缓存。
     /// 审查 145：**AtomicI32** —— UI 线程（WM_SIZE/WM_DISPLAYCHANGE）写、
@@ -225,6 +197,7 @@ impl ThreadState {
             size_dirty: false,
             resize_mode: false,
             hovered: false,
+            tray_registered: false,
             win_w: AtomicI32::new(0),
             win_h: AtomicI32::new(0),
         }
@@ -293,174 +266,62 @@ pub fn get_shared_seq() -> &'static AtomicU64 {
 // 设置页改 interval/refresh_auto/监控项开关后，采样线程需要立刻感知。
 // 用三个原子量做无锁镜像，避免给采样循环加共享锁。
 
-static SCHED_AUTO: AtomicBool = AtomicBool::new(true);
-static SCHED_INTERVAL_MS: AtomicU32 = AtomicU32::new(1000);
-/// 位 0..4 = cpu/mem/gpu/net/power 启用（位 4 = 功耗采样门 = power_enabled ∧ power_query）。
-/// cpu/mem/gpu 位含 `show_util` 的 OR 语义：Util 行开着时，即使 CPU/内存/GPU
-/// 行显示关闭，采样也必须继续 —— 否则综合占用无从计算（用户拍板）。
-static SCHED_ENABLED: AtomicU32 = AtomicU32::new(0b1_1111);
-/// Power 独立采样间隔（毫秒，与刷新率解耦）。
-static SCHED_POWER_INTERVAL_MS: AtomicU32 = AtomicU32::new(3000);
-/// Net 低频采样开关（独立分频 2s，速率按真实 Δt 计算不失真）。
-static SCHED_NET_LOW: AtomicBool = AtomicBool::new(true);
-/// Util 计算开关（综合占用行）。true 时采样线程每周期用最新快照算闭式解。
-static SCHED_UTIL: AtomicBool = AtomicBool::new(true);
-
-// 配置代际：设置改动 → 代际 +1 并唤醒采样线程（全关停车后靠它唤醒）。
-static CFG_GEN: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
-static CFG_CV: std::sync::Condvar = std::sync::Condvar::new();
-
-/// 采样线程睡眠等待：直到配置代际变化或 `timeout_ms` 到期。
-/// 返回最新代际。`timeout_ms = 0` 表示纯停车（无限等待，仅被配置变更唤醒）。
-pub fn wait_cfg_change(last_gen: u64, timeout_ms: u64) -> u64 {
-    let mut gen = CFG_GEN.lock().unwrap_or_else(|e| e.into_inner());
-    if *gen != last_gen {
-        return *gen;
-    }
-    if timeout_ms == 0 {
-        loop {
-            gen = CFG_CV.wait(gen).unwrap_or_else(|e| e.into_inner());
-            if *gen != last_gen {
-                break;
-            }
-        }
-    } else {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-        while *gen == last_gen {
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let (g, _) = CFG_CV
-                .wait_timeout(gen, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
-            gen = g;
-        }
-    }
-    *gen
+#[derive(Clone, Copy)]
+pub struct SamplerControl {
+    pub config: crate::sampler::SamplingConfig,
+    pub generation: u64,
+    pub resume_generation: u64,
+    pub stopped: bool,
 }
 
-/// 把当前配置发布给采样线程（启动与每次设置改动后调用）。
-pub fn publish_schedule_cfg(cfg: &Config) {
-    SCHED_AUTO.store(cfg.refresh_auto, Ordering::Relaxed);
-    SCHED_INTERVAL_MS.store(cfg.interval_ms, Ordering::Relaxed);
-    // 功耗采样门 = 行开关 ∧ 查询开关（性能页）：query 关 → 跳过 MSR 内核查询，
-    // 采样器把 Snapshot.power 显式置 Unavailable（功耗行显示 --）。
-    let power_gate = cfg.power_enabled && cfg.power_query;
-    // Util 数据源保障（用户拍板）：show_util 开启 ⇒ cpu/mem/gpu 采样位强制 ON，
-    // 与各自显示行开关取 OR。「行显示关」只关显示，不关 Util 的数据源。
-    let util_gate = cfg.show_util;
-    let mask = ((cfg.show_cpu || util_gate) as u32)
-        | (((cfg.show_mem || util_gate) as u32) << 1)
-        | (((cfg.show_gpu || util_gate) as u32) << 2)
-        | ((cfg.show_net as u32) << 3)
-        | ((power_gate as u32) << 4);
-    SCHED_ENABLED.store(mask, Ordering::Relaxed);
-    SCHED_POWER_INTERVAL_MS.store(cfg.power_interval_ms, Ordering::Relaxed);
-    SCHED_NET_LOW.store(cfg.net_low_freq, Ordering::Relaxed);
-    SCHED_UTIL.store(cfg.show_util, Ordering::Relaxed);
-    // 磁盘监控由各自的 show_disk_read/show_disk_write 开关决定（与 CPU/Mem 等一致）：
-    // 7/8 始终在 metric_order 中，行是否采样/显示由 show 标志控制。
-    // 开启采样后采样器按需创建/销毁 PDH 查询。
-    let disk_on = cfg.show_disk_read || cfg.show_disk_write;
-    SCHED_DISK.store(disk_on, Ordering::Relaxed);
-    // GPU 查询范围（主适配器/3D 引擎 only）随配置即时生效
-    crate::proc_gpu::set_gpu_scope(cfg.gpu_primary_only, cfg.gpu_3d_only);
-    // 数值类字段变化 ⇒ 请求一次强制屏障提交（审查项 2.2.5 / P1-16）。
-    // 审查 356：gpu_primary_only / gpu_3d_only 也属数值语义字段（GPU 查询
-    // 范围），纳入结构使改动触发强制屏障提交。
-    note_numeric_change(&NumericFields {
-        interval_ms: cfg.interval_ms,
-        refresh_auto: cfg.refresh_auto,
-        mask,
-        power_interval_ms: cfg.power_interval_ms,
-        disk_on,
-        net_low: cfg.net_low_freq,
-        gpu_primary_only: cfg.gpu_primary_only,
-        gpu_3d_only: cfg.gpu_3d_only,
+static SAMPLER_CONTROL: std::sync::LazyLock<(std::sync::Mutex<SamplerControl>, std::sync::Condvar)> =
+    std::sync::LazyLock::new(|| {
+        let control = SamplerControl {
+            config: crate::sampler::SamplingConfig::from(&Config::default()),
+            generation: 0,
+            resume_generation: 0,
+            stopped: false,
+        };
+        (std::sync::Mutex::new(control), std::sync::Condvar::new())
     });
-    // 唤醒采样线程（含全关停车状态）
-    let mut gen = CFG_GEN.lock().unwrap_or_else(|e| e.into_inner());
-    *gen += 1;
-    CFG_CV.notify_all();
-    drop(gen);
+
+pub fn sampler_control() -> SamplerControl {
+    *SAMPLER_CONTROL.0.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 磁盘采样开关：默认 false，用户在 monitor 配置文件里手动开启后变为 true。
-static SCHED_DISK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-// ─── 强制屏障提交（审查项 2.2.5 / P1-16） ──────────────────────
-//
-// 采样循环的提交门有静止模式：活跃度不足时最长 IDLE_MAX_MS（4.5s）才提交一帧。
-// 用户刚改完刷新率/监控项开关，若数值本身没波动，overlay 会停留旧值数秒，
-// 看起来像「设置没生效」。这里在配置发布点检测数值类字段变化，置位一次性
-// 请求标志，由采样线程下一帧消费并强制提交。
-//
-// 只跟踪会影响采样/数值语义的字段：颜色、字体、位置等纯外观项不动数值，无需
-// 惊动提交门（外观由渲染线程即时重绘）。
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct NumericFields {
-    interval_ms: u32,
-    refresh_auto: bool,
-    /// cpu/mem/gpu/net/power 采样位合成掩码。
-    mask: u32,
-    power_interval_ms: u32,
-    disk_on: bool,
-    net_low: bool,
-    /// GPU 查询范围（审查 356：改动走强制屏障提交）。
-    gpu_primary_only: bool,
-    gpu_3d_only: bool,
+pub fn wait_sampler_change(generation: u64, timeout: std::time::Duration) {
+    let control = SAMPLER_CONTROL.0.lock().unwrap_or_else(|e| e.into_inner());
+    let _state = SAMPLER_CONTROL
+        .1
+        .wait_timeout_while(control, timeout, |state| {
+            !state.stopped && state.generation == generation
+        })
+        .unwrap_or_else(|e| e.into_inner());
 }
 
-/// 首次发布只建立基线，不触发强制提交（启动阶段本来就要出第一帧）。
-static LAST_NUMERIC_FIELDS: std::sync::Mutex<Option<NumericFields>> = std::sync::Mutex::new(None);
-static FORCE_BARRIER_COMMIT: AtomicBool = AtomicBool::new(false);
-
-fn note_numeric_change(now: &NumericFields) {
-    let mut last = LAST_NUMERIC_FIELDS.lock().unwrap_or_else(|e| e.into_inner());
-    match *last {
-        Some(prev) if prev == *now => {}
-        Some(_) => FORCE_BARRIER_COMMIT.store(true, Ordering::Relaxed),
-        None => {}
+pub fn publish_schedule_cfg(cfg: &Config) {
+    let next = crate::sampler::SamplingConfig::from(cfg);
+    let mut control = SAMPLER_CONTROL.0.lock().unwrap_or_else(|e| e.into_inner());
+    if control.config != next {
+        control.config = next;
+        control.generation += 1;
+        SAMPLER_CONTROL.1.notify_all();
     }
-    *last = Some(*now);
 }
 
-/// 采样线程消费强制提交请求（读取即清零）。
-pub fn take_barrier_commit() -> bool {
-    FORCE_BARRIER_COMMIT.swap(false, Ordering::Relaxed)
+fn wake_sampler(reset_backoff: bool) {
+    let mut control = SAMPLER_CONTROL.0.lock().unwrap_or_else(|e| e.into_inner());
+    control.generation += 1;
+    if reset_backoff {
+        control.resume_generation += 1;
+    }
+    SAMPLER_CONTROL.1.notify_all();
 }
 
-/// 采样线程读取 Util 计算开关（设置页改动即时生效）。
-pub fn schedule_util() -> bool {
-    SCHED_UTIL.load(Ordering::Relaxed)
-}
-
-/// 采样线程读取磁盘采样开关（monitor 配置 show_disk）。
-pub fn schedule_disk() -> bool {
-    SCHED_DISK.load(Ordering::Relaxed)
-}
-
-/// 采样线程读取当前调度参数：(interval_ms, auto, [cpu, mem, gpu, net, power], power_interval_ms)。
-pub fn schedule_cfg() -> (u32, bool, [bool; 5], u32) {
-    let mask = SCHED_ENABLED.load(Ordering::Relaxed);
-    (
-        SCHED_INTERVAL_MS.load(Ordering::Relaxed),
-        SCHED_AUTO.load(Ordering::Relaxed),
-        [
-            mask & 1 != 0,
-            mask & 2 != 0,
-            mask & 4 != 0,
-            mask & 8 != 0,
-            mask & 16 != 0,
-        ],
-        SCHED_POWER_INTERVAL_MS.load(Ordering::Relaxed),
-    )
-}
-
-/// 采样线程读取 Net 低频开关（设置页改动即时生效）。
-pub fn schedule_net_low() -> bool {
-    SCHED_NET_LOW.load(Ordering::Relaxed)
+pub fn stop_sampler() {
+    let mut control = SAMPLER_CONTROL.0.lock().unwrap_or_else(|e| e.into_inner());
+    control.stopped = true;
+    SAMPLER_CONTROL.1.notify_all();
 }
 
 // ─── Error type ────────────────────────────────────────────────────────
@@ -505,6 +366,7 @@ const WM_SIZE: u32 = 0x0005;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_DESTROY: u32 = 0x0002;
 const WM_TIMER: u32 = 0x0113;
+use windows::Win32::UI::WindowsAndMessaging::WM_TIMECHANGE;
 const WM_POWERBROADCAST: u32 = 0x0218;
 const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
@@ -579,34 +441,20 @@ pub fn is_window_hovered(hwnd: HWND) -> bool {
     }
 }
 
-/// 唤醒采样线程的 oneshot 通道（app 侧 `setup_resume_channel()` 建立，rx 归采样线程）。
-///
-/// 语义是**降延迟，不是保正确**：采样线程所有等待点都带超时（`main.rs` 的
-/// `recv_timeout` 100 ms / 1 s / 5 s），所以一次丢失的 poke 最多让数值晚 5 秒，
-/// 不会永久定格。反过来说，它也不允许"静默失效"——通道失效意味着降延迟那一半
-/// 的能力没了，而现场只会表现为"偶尔慢半拍"，最难归因（审查项 2.1.6 / P1-21）。
-///
-/// ⚠️ 隐含契约：`OnceLock<Sender>` 只在**本进程**有效，且 rx 一旦被 drop 就永久失效。
-/// 现在靠"采样线程每轮 `catch_unwind`、永不退出"成立；若哪天改成"panic 即退出并重启"，
-/// 必须把这里换成 `Mutex<Option<Sender>>` 并在线程重建时装新值。
-/// 只有第一实例持有本通道：第二实例里 `get()` 恒为 `None`（见 `handle_second_instance`）。
-static RESUME_NOTIFY: OnceLock<std::sync::mpsc::Sender<()>> = OnceLock::new();
-
-/// poke 采样线程：**发送失败必须留痕**（审查项 2.1.6 / P1-21）。
-///
-/// 旧写法是 5 处 `let _ = tx.send(())` —— 通道正是"采样线程不退出"这一隐含契约的
-/// 唯一观测点，把返回值丢掉等于把唯一的报警器拆了。
-fn poke_sampler(reason: &str) {
-    match RESUME_NOTIFY.get() {
-        None => crate::probe::log(&format!("resume poke 跳过（{reason}）：通道尚未建立")),
-        Some(tx) => {
-            if let Err(e) = tx.send(()) {
-                crate::probe::log(&format!(
-                    "resume poke 失败（{reason}）：{e} —— 采样线程已退出？最多晚 5 秒刷新"
-                ));
+fn realign_clock(hwnd: HWND) {
+    if let Some(state) = unsafe { get_state_ptr(hwnd).as_ref() } {
+        if state.cfg.show_time {
+            crate::gdi::rearm_clock_timer(hwnd, state.cfg.time_show_seconds);
+            if !state.dragging && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                crate::render_thread::request(hwnd, &state.cfg);
             }
         }
     }
+}
+
+fn poke_sampler(reason: &str) {
+    wake_sampler(true);
+    crate::probe::log_lazy(|| format!("sampler wake: {reason}"));
 }
 
 /// 即将挂起标志：wndproc 在 PBT_APMSUSPEND 时置位，采样线程检测到后暂停采样。
@@ -635,6 +483,7 @@ static SESSION_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 /// 全屏检测定时器 ID。
 const FULLSCREEN_TIMER_ID: usize = 16;
+static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 
 /// 上一帧是否处于全屏状态（用于边沿检测）。
 static WAS_FULLSCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -644,12 +493,12 @@ pub fn session_locked() -> bool {
     SESSION_LOCKED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// 是否处于远程桌面会话中（由全屏检测定时器更新，采样线程只读）。
-static IN_REMOTE_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// 采样线程查询：是否在远程会话中。远程会话中降低采样频率。
+
 pub fn in_remote_session() -> bool {
-    IN_REMOTE_SESSION.load(std::sync::atomic::Ordering::SeqCst)
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SYSTEM_METRICS_INDEX};
+    const SM_REMOTESESSION: SYSTEM_METRICS_INDEX = SYSTEM_METRICS_INDEX(0x1000);
+    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
 }
 
 unsafe extern "system" fn wndproc(
@@ -764,7 +613,7 @@ unsafe fn wndproc_inner(
                 let mut changed = false;
                 if state.pos_dirty || state.size_dirty {
                     // 释放时统一做一次安全钳制（WM_MOUSEMOVE 拖动中刻意不 clamp）。
-                    if let Some(rect) = clamp_window_into_view(hwnd) {
+                    if let Some(rect) = clamp_window_into_view(hwnd, false) {
                         if state.pos_dirty {
                             state.cfg.window_pos = Some((rect.left, rect.top));
                             changed = true;
@@ -806,7 +655,7 @@ unsafe fn wndproc_inner(
             if let Some(state) = get_state_ptr(hwnd).as_mut() {
                 // 标题栏拖动 / 边框缩放同样做一次钳制，
                 // 否则窗口可以被完全拖出显示器（再也抓不回来）。
-                if let Some(rect) = clamp_window_into_view(hwnd) {
+                if let Some(rect) = clamp_window_into_view(hwnd, false) {
                     state.cfg.window_pos = Some((rect.left, rect.top));
                     state.cfg.window_size =
                         Some((rect.right - rect.left, rect.bottom - rect.top));
@@ -855,21 +704,28 @@ unsafe fn wndproc_inner(
             LRESULT(0)
         }
 
+        WM_TIMECHANGE => {
+            realign_clock(hwnd);
+            LRESULT(0)
+        }
         WM_TIMER => {
-            // CLOCK 定时器到点：先重对齐下一次到期（显示秒 → 下一个秒边界 1Hz；
-            // 隐藏秒 → 下一个分边界 1/分），再走统一渲染入口。例行唤醒不自增
-            // 渲染纪元——无新请求时 render 顶部的快速路径会直接返回。
             if _wparam.0 == crate::gdi::CLOCK_TIMER_ID {
-                // 节奏跟随当前配置：显示秒 = 1Hz，隐藏秒 = 1/分。
-                let secs = get_state_ptr(hwnd)
-                    .as_ref()
-                    .map(|s| s.cfg.time_show_seconds)
-                    .unwrap_or(true);
-                crate::gdi::rearm_clock_timer(hwnd, secs);
+                realign_clock(hwnd);
+                return LRESULT(0);
             }
 
             // 全屏检测定时器（1s 间隔）：检测前台窗口是否全屏，触发隐藏/恢复。
             if _wparam.0 == FULLSCREEN_TIMER_ID {
+                // Explorer 尚未就绪时，下一次 tick 再尝试注册。
+                let state = get_state_ptr(hwnd);
+                if state.as_ref().is_some_and(|s| !s.tray_registered)
+                    && !windows::Win32::UI::WindowsAndMessaging::GetShellWindow().is_invalid()
+                {
+                    let registered = crate::tray::add(hwnd);
+                    if let Some(state) = get_state_ptr(hwnd).as_mut() {
+                        state.tray_registered = registered;
+                    }
+                }
                 let cfg = get_state_ptr(hwnd)
                     .as_ref()
                     .map(|s| s.cfg);
@@ -877,51 +733,33 @@ unsafe fn wndproc_inner(
                     .map(|c| c.fullscreen_auto_hide)
                     .unwrap_or(false);
 
-                if enabled {
-                    let is_full = is_foreground_fullscreen();
-                    let was_full = WAS_FULLSCREEN.load(Ordering::Relaxed);
+                let is_full = enabled && is_foreground_fullscreen();
+                let was_full = WAS_FULLSCREEN.load(Ordering::Relaxed);
 
-                    if is_full != was_full {
-                        WAS_FULLSCREEN.store(is_full, Ordering::Relaxed);
-                        if is_full {
-                            // 进入全屏 → 隐藏悬浮窗
-                            mark_overlay_hidden(true);
-                            let _ = ShowWindow(hwnd, SW_HIDE);
-                            crate::probe::log("fullscreen: hiding overlay");
-                        } else {
-                            // 退出全屏 → 恢复悬浮窗
-                            mark_overlay_hidden(false);
-                            let _ = ShowWindow(hwnd, SW_SHOW);
-                            // 唤醒采样线程：隐藏期间到期的 sleep 醒来后，它会阻塞在
-                            // 「不可见 → 等待 resume」上；本路径漏发信号曾导致采样
-                            // 永久冻结（2026-09-14 实测：20:44 起数值停更 3 小时）。
-                            poke_sampler("fullscreen-restore");
-                            // 恢复时立即渲染一帧
-                            if let Some(state) = get_state_ptr(hwnd).as_ref() {
-                                crate::render_thread::request(hwnd, &state.cfg);
-                            }
-                            crate::probe::log("fullscreen: restoring overlay");
+                if is_full != was_full {
+                    WAS_FULLSCREEN.store(is_full, Ordering::Relaxed);
+                    if is_full {
+                        // 进入全屏 → 隐藏悬浮窗
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        crate::probe::log("fullscreen: hiding overlay");
+                    } else {
+                        // 退出全屏 → 恢复悬浮窗
+                        let _ = ShowWindow(hwnd, SW_SHOW);
+                        // 唤醒采样线程：隐藏期间到期的 sleep 醒来后，它会阻塞在
+                        // 「不可见 → 等待 resume」上；本路径漏发信号曾导致采样
+                        // 永久冻结（2026-09-14 实测：20:44 起数值停更 3 小时）。
+                        poke_sampler("fullscreen-restore");
+                        // 恢复时立即渲染一帧
+                        if let Some(state) = get_state_ptr(hwnd).as_ref() {
+                            crate::render_thread::request(hwnd, &state.cfg);
                         }
+                        crate::probe::log("fullscreen: restoring overlay");
                     }
                 }
 
-                // 远程桌面会话检测：GetSystemMetrics(SM_REMOTESESSION) 在远程会话中返回 TRUE。
-                // 采样线程据此降低采样频率（延长 sleep 间隔），减少资源占用。
-                // windows crate 的 GetSystemMetrics 需要 SYSTEM_METRICS_INDEX 包装常量值。
-                {
-                    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SYSTEM_METRICS_INDEX};
-                    const SM_REMOTESESSION: SYSTEM_METRICS_INDEX =
-                        SYSTEM_METRICS_INDEX(0x1000i32);
-                    let remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 };
-                    if remote != IN_REMOTE_SESSION.load(Ordering::SeqCst) {
-                        IN_REMOTE_SESSION.store(remote, Ordering::SeqCst);
-                        crate::probe::log(if remote {
-                            "session: entered remote desktop — reducing sampling frequency"
-                        } else {
-                            "session: left remote desktop — restoring normal sampling"
-                        });
-                    }
-                }
+
+
+                return LRESULT(0);
             }
 
             // 拖动期间不渲染：随时可能已被 SetWindowPos 刷新过几何，渲染只会
@@ -972,10 +810,7 @@ unsafe fn wndproc_inner(
             match mouse {
                 WM_LBUTTONUP => {
                     let visible = IsWindowVisible(hwnd).as_bool();
-                    if visible {
-                        mark_overlay_hidden(true);
-                    } else {
-                        mark_overlay_hidden(false);
+                    if !visible {
                         // E1：唤醒采样线程（事件驱动，不再依赖其隐藏轮询）
                         poke_sampler("tray-show");
                         if let Some(state) = get_state_ptr(hwnd).as_ref() {
@@ -988,11 +823,7 @@ unsafe fn wndproc_inner(
                     if let Some(cmd) = crate::menu::show_tray_menu(hwnd) {
                         match cmd {
                             crate::menu::IDM_SETTINGS => crate::settings::open_settings(hwnd),
-                            crate::menu::IDM_RESTART => {
-                                // 快速重启的 exit(0) 会跳过退出保存路径，先同步落盘。
-                                save_current_config(hwnd);
-                                crate::restart::quick_restart();
-                            }
+                            crate::menu::IDM_RESTART => restart_after_save(hwnd),
                             crate::menu::IDM_QUIT => {
                                 let _ = DestroyWindow(hwnd);
                             }
@@ -1032,8 +863,7 @@ unsafe fn wndproc_inner(
 
         // ── 外部程序（引导程序「完成」）请求快速重启：先同步落盘再让出互斥体 ──
         WM_QUICK_RESTART => {
-            save_current_config(hwnd);
-            crate::restart::quick_restart();
+            restart_after_save(hwnd);
             LRESULT(0)
         }
 
@@ -1082,6 +912,7 @@ unsafe fn wndproc_inner(
 
         // 自愈：显示变化 → 重建 DIB 缓存（屏幕 DC 可能改变）+ 直接重画一帧
         WM_DISPLAYCHANGE => {
+            let _ = clamp_window_into_view(hwnd, true);
             crate::proc_gpu::invalidate_topology();
             crate::gdi::invalidate_dib_cache();
             // 显示器变化可能改变窗口尺寸/位置 → 使尺寸缓存失效，下次渲染重新取（P1-10）
@@ -1109,6 +940,7 @@ unsafe fn wndproc_inner(
                     // SAMPLER_SUSPENDED 后暂停采样（低频busy-wait），窗口隐藏时
                     // 采样线程已通过 IsWindowVisible 挂起，这里是双保险。
                     SAMPLER_SUSPENDED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    wake_sampler(false);
                     crate::probe::log("power: entering suspend — marking sampler paused");
                 }
                 PBT_APMRESUMEAUTOMATIC => {
@@ -1125,6 +957,7 @@ unsafe fn wndproc_inner(
                     // NotifyIpInterfaceChange 回调不覆盖唤醒事件：置位后下次采样
                     // 立即全表重枚举，不必等 60s 兜底（与 GPU / MSR 对称自愈）。
                     crate::proc_net::invalidate_topology();
+                    realign_clock(hwnd);
                     poke_sampler("power-resume-automatic");
                     crate::probe::log("power: resumed (automatic)");
                 }
@@ -1151,6 +984,7 @@ unsafe fn wndproc_inner(
             match _wparam.0 as u32 {
                 WTS_SESSION_LOCK => {
                     SESSION_LOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    wake_sampler(false);
                     crate::probe::log("session locked -> sampler paused");
                 }
                 WTS_SESSION_UNLOCK => {
@@ -1179,9 +1013,17 @@ unsafe fn wndproc_inner(
             LRESULT(0)
         }
 
-        // 二次启动（第二实例）→ 由**本实例**打开设置页
+        // 第二次手动启动时，由主实例决定恢复悬浮窗还是打开设置。
         WM_OPEN_SETTINGS => {
-            crate::settings::open_settings(hwnd);
+            if _wparam.0 != 0 && !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                poke_sampler("second-instance-show");
+                if let Some(state) = get_state_ptr(hwnd).as_ref() {
+                    crate::render_thread::request(hwnd, &state.cfg);
+                }
+            } else {
+                crate::settings::open_settings(hwnd);
+            }
             LRESULT(0)
         }
 
@@ -1191,13 +1033,17 @@ unsafe fn wndproc_inner(
             LRESULT(0)
         }
         WM_AUTOSTART_DONE => {
-            apply_autostart_result_ui(hwnd, _wparam.0 != 0, lparam.0 != 0);
+            if let Some((requested, ok)) = crate::autostart::take_user_result() {
+                apply_autostart_result_ui(hwnd, requested, ok);
+            }
             LRESULT(0)
         }
 
         WM_ERASEBKGND => LRESULT(1),
 
         WM_DESTROY => {
+            stop_sampler();
+            crate::render_thread::stop();
             unsafe {
                 use windows::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification;
                 use windows::Win32::UI::WindowsAndMessaging::KillTimer;
@@ -1208,15 +1054,22 @@ unsafe fn wndproc_inner(
                 let _ = KillTimer(hwnd, crate::gdi::CLOCK_TIMER_ID);
                 let _ = KillTimer(hwnd, crate::gdi::ANIM_TIMER_ID);
             }
-            // DIB 缓存（HBITMAP + 内存 DC）显式释放，避免"窗口已销毁但 GDI 对象
-            // 一直留到进程退出"。同时清掉 HWND 缓存。
+            // 关闭后的渲染线程释放自己拥有的位图和 DC。
             crate::gdi::invalidate_dib_cache();
             OVERLAY_HWND.store(0, Ordering::Release);
-            crate::tray::remove(hwnd);
+            if get_state_ptr(hwnd).as_ref().is_some_and(|s| s.tray_registered) {
+                crate::tray::remove(hwnd);
+            }
             PostQuitMessage(0);
             LRESULT(0)
         }
 
+        _ if TASKBAR_CREATED.get().is_some_and(|&id| id != 0 && id == msg) => {
+            if let Some(state) = get_state_ptr(hwnd).as_mut() {
+                state.tray_registered = false;
+            }
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, _wparam, lparam),
     }
 }
@@ -1247,20 +1100,17 @@ pub fn modify_config(hwnd: HWND, f: impl FnOnce(&mut Config)) {
     }
 }
 
-/// 同步落盘悬浮窗当前内存配置。
-/// 快速重启的 `exit(0)` 会带走后台写线程，`save_config_async` 在重启路径上不可用。
-fn save_current_config(hwnd: HWND) {
-    if let Some(state) = unsafe { get_state_ptr(hwnd).as_ref() } {
-        // 审查 367：落盘失败留痕 —— 快速重启前同步落盘丢配置最难排查。
-        if !crate::config_io::save_config(&state.cfg) {
-            crate::probe::log("window: save_current_config FAILED（快速重启前落盘失败）");
-        }
+/// Read-only recovery can restart directly. Otherwise flush the latest config before exiting.
+fn restart_after_save(hwnd: HWND) {
+    let saved = crate::config_io::config_degraded()
+        || get_config_of(hwnd).is_some_and(|cfg| crate::config_io::save_config(&cfg));
+    if saved {
+        crate::restart::quick_restart();
+    } else {
+        crate::probe::degrade("quick restart cancelled: current configuration could not be saved");
     }
 }
 
-/// 外部程序（引导程序）通知：重新读配置文件并刷新悬浮窗。
-/// 与 WM_RECONFIG 的区别：WM_RECONFIG 用内存里的配置刷新，
-/// 本函数会先重新读文件，再刷新。
 fn reload_config_and_refresh(hwnd: HWND) {
     // 1. 重新读配置文件
     let new_cfg = match crate::config_io::load_config() {
@@ -1404,38 +1254,18 @@ const GWL_EXSTYLE: i32 = -20;
 
 /// 应用「鼠标可穿透」（设置面板开关，报告 §5 窗口页）。
 /// 悬浮窗本就是 WS_EX_LAYERED，切换 WS_EX_TRANSPARENT 即可让鼠标事件穿透。
-/// **UI 线程侧**落地「开机自启」开关的异步应用结果（`WM_AUTOSTART_DONE`）。
-///
-/// # 为什么要有这一层（自愈 / 防御）
-///
-/// 开关值是**先**写进内存并立刻回显的（设置页不能等注册表），系统侧则由
-/// [`crate::autostart::apply_user_async`] 在后台线程完成。两者可能不一致：
-///
-/// - 成功 → 什么都不用做，内存值即真相；
-/// - 失败（组策略 / 权限 / 用户取消 UAC）→ **按系统真实状态回滚**并提示。
-///   回滚目标取自 [`crate::autostart::state`]（读注册表与 StartupApproved），
-///   而不是简单取反 —— 用户可能在任务管理器里动过开关，"取反"会把真实状态
-///   写反、下一轮幂等同步又改回来，反复横跳。
-///
-/// 落盘同样在这里做：内存值与磁盘必须一致，否则重启后开关又变回原样。
 fn apply_autostart_result_ui(hwnd: HWND, requested: bool, ok: bool) {
-    if ok {
-        crate::probe::log(&format!("autostart: toggle ON={requested} applied OK"));
+    let Some(mut cfg) = get_config_of(hwnd) else { return };
+    if !ok {
+        show_autostart_failed_notice(hwnd, requested, cfg.autostart);
         return;
     }
-    // 失败：系统真实状态 = 已注册？（true=仍自启 / false=确实没注册）
-    let real = crate::autostart::state_as_switch(crate::autostart::state());
-    crate::probe::log(&format!(
-        "autostart: toggle ON={requested} FAILED -> real={real}; rolling switch back"
-    ));
-    if let Some(mut cfg) = get_config_of(hwnd) {
-        if cfg.autostart != real {
-            cfg.autostart = real;
-            modify_config(hwnd, |c| *c = cfg);
-            let _ = crate::config_io::save_config(&cfg);
-        }
+    cfg.autostart = requested;
+    modify_config(hwnd, |current| *current = cfg);
+    if !crate::config_io::save_config_async(&cfg) {
+        crate::probe::degrade("autostart: OS change succeeded but configuration save could not be queued");
     }
-    show_autostart_failed_notice(hwnd, requested, real);
+    crate::settings::invalidate_settings();
 }
 
 /// 自启写入失败的用户提示。用系统 `MessageBoxW`（与 `show_teardown_notice`
@@ -1500,23 +1330,24 @@ pub fn snap_overlay_to_corner(hwnd: HWND, corner: u8) {
         // 审查 373：贴角按**目标显示器**取整屏矩形（MonitorFromPoint），不再
         // 只用主屏 —— 多显示器下贴副屏角落会被拉回主屏。审查 374：显式列出
         // 0..=3，非法值回落左下并留痕（原先 `_ =>` 把任何 >3 的垃圾都当左下）。
-        let (sw, sh) = {
+        let rc = {
             let center = POINT {
                 x: (r.left + r.right) / 2,
                 y: (r.top + r.bottom) / 2,
             };
-            screen_size_of(center)
+            let Some(rc) = monitor_rect_at(center) else { return };
+            rc
         };
         let w = r.right - r.left;
         let h = r.bottom - r.top;
         let (x, y) = match corner {
-            0 => (sw - w - MARGIN, MARGIN),                 // 右上
-            1 => (sw - w - MARGIN, sh - h - MARGIN),        // 右下
-            2 => (MARGIN, MARGIN),                          // 左上
-            3 => (MARGIN, sh - h - MARGIN),                 // 左下
+            0 => (rc.right - w - MARGIN, rc.top + MARGIN),                 // 右上
+            1 => (rc.right - w - MARGIN, rc.bottom - h - MARGIN),          // 右下
+            2 => (rc.left + MARGIN, rc.top + MARGIN),                      // 左上
+            3 => (rc.left + MARGIN, rc.bottom - h - MARGIN),               // 左下
             other => {
                 crate::probe::log(&format!("snap_overlay_to_corner: invalid corner {other} -> bottom-left"));
-                (MARGIN, sh - h - MARGIN)
+                (rc.left + MARGIN, rc.bottom - h - MARGIN)
             }
         };
         let sp = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1527,8 +1358,8 @@ pub fn snap_overlay_to_corner(hwnd: HWND, corner: u8) {
     }
 }
 
-/// 指定点所在显示器的整屏尺寸（审查 373：snap 用，替代主屏 GetDC(None)）。
-fn screen_size_of(pt: POINT) -> (i32, i32) {
+/// 取最近显示器的完整矩形，保留副屏的坐标原点。
+fn monitor_rect_at(pt: POINT) -> Option<RECT> {
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromPoint, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     };
@@ -1538,12 +1369,7 @@ fn screen_size_of(pt: POINT) -> (i32, i32) {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            let rc = mi.rcMonitor;
-            (rc.right - rc.left, rc.bottom - rc.top)
-        } else {
-            get_screen_size()
-        }
+        GetMonitorInfoW(hmon, &mut mi).as_bool().then_some(mi.rcMonitor)
     }
 }
 
@@ -1572,34 +1398,30 @@ const MIN_VISIBLE: i32 = 40;
 ///   合法停在副屏的位置拉回主屏；
 /// - 副屏常在主屏左侧/上方，坐标为**负值且合法**，不能用 `max(0, …)` 夹掉。
 ///
-/// 窗口一旦完全离开所有显示器就无法再被拖回（悬浮窗没有任务栏/标题栏入口），
-/// 所以这里保证至少 `MIN_VISIBLE` 像素落在屏内。
-fn clamp_to_visible(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+/// 启动与显示器变化要求窗口完整落在一台显示器内，手动拖放只保证至少 `MIN_VISIBLE` 像素可见。
+fn clamp_to_visible(x: i32, y: i32, w: i32, h: i32, fully_visible: bool) -> (i32, i32) {
+    let center = POINT {
+        x: x.saturating_add(w / 2),
+        y: y.saturating_add(h / 2),
     };
-    let center = POINT { x: x + w / 2, y: y + h / 2 };
-    unsafe {
-        let hmon = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            return (x, y);
-        }
-        let rc = mi.rcMonitor;
-        let (min_x, max_x) = (rc.left - w + MIN_VISIBLE, rc.right - MIN_VISIBLE);
-        let (min_y, max_y) = (rc.top - h + MIN_VISIBLE, rc.bottom - MIN_VISIBLE);
-        // 窗口比显示器还宽时 min > max，clamp 会直接 panic
-        let (min_x, min_y) = (min_x.min(max_x), min_y.min(max_y));
-        (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+    let Some(rc) = monitor_rect_at(center) else { return (x, y) };
+    if fully_visible {
+        return (
+            x.clamp(rc.left, (rc.right - w).max(rc.left)),
+            y.clamp(rc.top, (rc.bottom - h).max(rc.top)),
+        );
     }
+    let visible_w = MIN_VISIBLE.min(w).min(rc.right - rc.left);
+    let visible_h = MIN_VISIBLE.min(h).min(rc.bottom - rc.top);
+    (
+        x.clamp(rc.left - w + visible_w, rc.right - visible_w),
+        y.clamp(rc.top - h + visible_h, rc.bottom - visible_h),
+    )
 }
 
 /// 拖动 / 缩放结束后做一次安全钳制（兑现 `WM_MOUSEMOVE` 里"释放时统一钳制"的承诺）。
 /// 返回钳制后的窗口矩形；取不到矩形时返回 `None`，调用方沿用旧值。
-fn clamp_window_into_view(hwnd: HWND) -> Option<RECT> {
+fn clamp_window_into_view(hwnd: HWND, fully_visible: bool) -> Option<RECT> {
     let mut rect = RECT::default();
     unsafe {
         if !GetWindowRect(hwnd, &mut rect).as_bool() {
@@ -1608,7 +1430,7 @@ fn clamp_window_into_view(hwnd: HWND) -> Option<RECT> {
     }
     let w = rect.right - rect.left;
     let h = rect.bottom - rect.top;
-    let (x, y) = clamp_to_visible(rect.left, rect.top, w, h);
+    let (x, y) = clamp_to_visible(rect.left, rect.top, w, h, fully_visible);
     if x != rect.left || y != rect.top {
         unsafe {
             // 审查 376：钳制失败返回 None —— 原先把钳制坐标写回 rect 让调用方
@@ -1645,22 +1467,12 @@ pub struct OverlayWindow {
 }
 
 /// Sets up the resume-notification channel (sampling thread end).
-pub fn setup_resume_channel() -> std::sync::mpsc::Receiver<()> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    // `set` 失败 = 已有通道（采样线程被重建后再次 setup）。旧写法 `let _ =` 把
-    // 「新 rx 永不收到 poke」这一事实吞掉：此时 poke 会打到**旧** Sender，
-    // 而旧 rx 早已丢弃 ⇒ send 报错（由 `poke_sampler` 留痕），但线程重建的
-    // 事实必须在这里可见，否则只看到一串 send 失败却不知其因（审查项 2.1.6）。
-    if RESUME_NOTIFY.set(tx).is_err() {
-        crate::probe::log(
-            "resume notify: 通道已存在，本次 setup 的 receiver 不会收到 poke（依赖超时兜底）",
-        );
-    }
-    rx
-}
 
 impl OverlayWindow {
     pub fn new(cfg: Config) -> Result<Self, WinError> {
+        let taskbar_created = *TASKBAR_CREATED.get_or_init(|| unsafe {
+            windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows::core::w!("TaskbarCreated"))
+        });
         let mut state = Box::new(ThreadState::new(cfg));
         // GWLP_USERDATA pointer — must stay valid for the lifetime of the window.
         let state_ptr = &*state as *const ThreadState as isize;
@@ -1727,7 +1539,7 @@ impl OverlayWindow {
 
         // 历史保存的位置可能因为拔掉副屏 / 改分辨率而完全落到显示器外，
         // 悬浮窗没有任务栏入口，一旦出屏就再也拖不回来 —— 启动时先钳一次。
-        let (pos_x, pos_y) = clamp_to_visible(pos_x, pos_y, win_w, win_h);
+        let (pos_x, pos_y) = clamp_to_visible(pos_x, pos_y, win_w, win_h, true);
 
         let mut ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         if state.cfg.topmost {
@@ -1788,7 +1600,10 @@ impl OverlayWindow {
             };
             // 审查 379：UIPI 白名单补 WM_OPEN_SETTINGS —— 双击托盘/第二实例
             // 打开设置同样要跨完整性投递（缺它时被静默丢弃，「双击打开设置无效」）。
-            for msg in [WM_RELOAD_CONFIG, WM_QUICK_RESTART, WM_OPEN_SETTINGS] {
+            for msg in [WM_RELOAD_CONFIG, WM_QUICK_RESTART, WM_OPEN_SETTINGS, taskbar_created]
+                .into_iter()
+                .filter(|&msg| msg != 0)
+            {
                 // 这条 API 的返回值**必须判**（批次 5 项 ⑥ 的 A 层同族）：放行失败时
                 // 引导侧的 `PostMessageW` **仍返回成功**（UIPI 是静默丢弃），于是
                 // 「引导改了设置、悬浮窗毫无反应」在两端的日志里都显示成功。
@@ -1889,45 +1704,12 @@ impl Drop for OverlayWindow {
     }
 }
 
-/// 第二次启动时的行为决策（通过标记文件判断）：
-/// - 悬浮窗隐藏 → 显示悬浮窗（用户可能想查看数据）
-/// - 悬浮窗显示 → 打开设置页（用户明确想改设置）
-///
-/// 返回值：第二实例应立即退出（老窗口已处理）。
+/// 通知主实例；窗口尚未建立或投递失败时，由第二实例稍后再试。
 pub fn handle_second_instance() -> bool {
-    let hidden = is_overlay_hidden();
-    crate::probe::log(&format!(
-        "second_instance: overlay_hidden={} -> {}",
-        hidden,
-        if hidden { "show overlay" } else { "open settings" }
-    ));
-    // 用 EnumWindows 找主窗口句柄（用于显示/开设置）。
-    // 这是纯显示路径的句柄获取，不参与状态判断。
-    match find_overlay_hwnd() {
-        Some(hwnd) => {
-            if hidden {
-                mark_overlay_hidden(false);
-                unsafe { let _ = ShowWindow(hwnd, SW_SHOW); }
-                // 这里**不**poke 采样线程：`RESUME_NOTIFY` 是本进程的 `OnceLock`，
-                // 第二实例里恒为 `None`，旧写法 `if let Some(tx) = …` 是纯死代码
-                // （审查项 2.1.6）。显示后的唤醒由采样线程自身的 1s 可见性重查兜底
-                // （`main.rs` 隐藏等待循环），代价最多 1s 延迟，不会漏刷新。
-            } else {
-                // ⚠️ 必须投递给**第一实例**：本函数运行在第二实例，而 SETTINGS_HWND
-                // 是本进程的模块静态（= -1）→ 直接 open_settings 会在这里 create_dialog
-                // 建窗，随后 main 立刻 `std::process::exit(0)`，窗口从未进入消息循环即
-                // 被销毁（用户现象：悬浮窗可见时双击 exe 毫无反应）。
-                unsafe {
-                    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-                    let _ = PostMessageW(hwnd, WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
-                }
-            }
-        }
-        None => {
-            crate::probe::log("second_instance: overlay hwnd not found");
-        }
-    }
-    true
+    find_overlay_hwnd().is_some_and(|hwnd| unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+        PostMessageW(hwnd, WM_OPEN_SETTINGS, WPARAM(1), LPARAM(0)).is_ok()
+    })
 }
 
 /// 用 EnumWindows + GetClassNameW 按窗口类名找悬浮窗句柄。

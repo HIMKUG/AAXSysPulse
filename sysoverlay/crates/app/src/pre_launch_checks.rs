@@ -7,13 +7,13 @@
 //! Each check has a "continue count" - after 3 continue clicks, the check
 //! is permanently skipped. Each check is also only shown once per week.
 
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
+use aaxsyspulse_core::types::Lang;
+use aaxsyspulse_win::i18n::t;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Services::{OpenSCManagerW, OpenServiceW, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_QUERY_STATUS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND, IDOK,
+    MessageBoxExW, IDOK, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND,
 };
 
 /// MSR 驱动服务名：契约常量，引导 `driver.rs` 建的同一个服务（7.1.2 / P1-22）。
@@ -109,24 +109,21 @@ pub fn is_driver_loaded() -> bool {
     }
 }
 
-/// Show a native Windows message box
-fn show_message_box(title: &str, message: &str, flags: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE) -> windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_RESULT {
-    let title_wide: Vec<u16> = OsStr::new(title)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let message_wide: Vec<u16> = OsStr::new(message)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-
+fn confirm_startup(lang: Lang, title_key: &str, message_key: &str) -> bool {
+    let title = aaxsyspulse_core::contract::wide_of(t(lang, title_key));
+    let message = aaxsyspulse_core::contract::wide_of(t(lang, message_key));
+    let language_id = match lang {
+        Lang::En => 0x0409,
+        Lang::Zh => 0x0804,
+    };
     unsafe {
-        MessageBoxW(
+        MessageBoxExW(
             None,
-            windows::core::PCWSTR(message_wide.as_ptr()),
-            windows::core::PCWSTR(title_wide.as_ptr()),
-            MB_ICONWARNING | flags | MB_SETFOREGROUND,
-        )
+            windows::core::PCWSTR(message.as_ptr()),
+            windows::core::PCWSTR(title.as_ptr()),
+            MB_ICONWARNING | MB_OKCANCEL | MB_SETFOREGROUND,
+            language_id,
+        ) == IDOK
     }
 }
 
@@ -160,18 +157,8 @@ pub fn run_pre_launch_checks(cfg: &mut aaxsyspulse_core::config::Config) -> Outc
             && (cfg.admin_check_last_date == 0 || week_passed_admin);
 
         if should_check {
-            let title = "AAXSysPulse - Administrator Privileges Required";
-            let message = "[Admin Privileges Required]\n\n\
-                           Administrator privileges are required for power monitoring functionality.\n\
-                           Without admin rights, power monitoring will be disabled.\n\n\
-                           Click Continue to launch anyway (power monitoring will be unavailable).\n\
-                           Click Cancel to exit.\n\n\
-                           Note: This warning will appear once per week.\n\
-                           After 3 continue clicks, this warning will no longer appear.";
+            if confirm_startup(cfg.lang, "StartupAdminTitle", "StartupAdminBody") {
 
-            let ret = show_message_box(title, message, MB_OKCANCEL);
-
-            if ret.0 == IDOK.0 {
                 // User clicked Continue
                 cfg.admin_check_continue_count += 1;
                 cfg.admin_check_last_date = today;
@@ -179,7 +166,7 @@ pub fn run_pre_launch_checks(cfg: &mut aaxsyspulse_core::config::Config) -> Outc
                 // Proceed to check 2
             } else {
                 // User clicked Cancel or closed dialog
-                return Outcome { proceed: false, changed: true };
+                return Outcome { proceed: false, changed };
             }
         }
     }
@@ -193,18 +180,8 @@ pub fn run_pre_launch_checks(cfg: &mut aaxsyspulse_core::config::Config) -> Outc
             && (cfg.driver_check_last_date == 0 || week_passed_driver);
 
         if should_check {
-            let title = "AAXSysPulse - Driver Not Loaded";
-            let message = "[MSR Driver Not Loaded]\n\n\
-                           AAXSysPulse WinRing0 MSR driver is not installed or not running.\n\
-                           Power monitoring will be unavailable until the driver is installed.\n\n\
-                           Click Continue to launch anyway (power monitoring will be disabled).\n\
-                           Click Cancel to exit.\n\n\
-                           Note: This warning will appear once per week.\n\
-                           After 3 continue clicks, this warning will no longer appear.";
+            if confirm_startup(cfg.lang, "StartupDriverTitle", "StartupDriverBody") {
 
-            let ret = show_message_box(title, message, MB_OKCANCEL);
-
-            if ret.0 == IDOK.0 {
                 // User clicked Continue
                 cfg.driver_check_continue_count += 1;
                 cfg.driver_check_last_date = today;
@@ -212,7 +189,7 @@ pub fn run_pre_launch_checks(cfg: &mut aaxsyspulse_core::config::Config) -> Outc
                 // Proceed to main app
             } else {
                 // User clicked Cancel or closed dialog
-                return Outcome { proceed: false, changed: true };
+                return Outcome { proceed: false, changed };
             }
         }
     }
