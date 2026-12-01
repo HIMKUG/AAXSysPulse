@@ -14,7 +14,7 @@
 | 主程序 | `AAXSysPulse.exe`（纯 Rust，cargo bin，零 GUI 运行时依赖） |
 | 引导程序 | `AAXSysPulse-Guide.exe`（Tauri 2：Rust 后端 + Vue 3 前端，负责安装/驱动/14 页向导/卸载） |
 | 构建系统 | 单 Cargo workspace（清单在**仓库根 `Cargo.toml`**，cargo 必须从根目录跑） |
-| 版本真源 | `[workspace.package] version = "0.7.1"`，由 `guide-app/src-tauri/build.rs` 断言与 `package.json`/`tauri.conf.json` 一致 |
+| 版本真源 | `[workspace.package] version = "0.7.2"`，由 `guide-app/src-tauri/build.rs` 断言与 `package.json`/`tauri.conf.json` 一致 |
 
 ### 产物位置（相对仓库根）
 - `target/release/AAXSysPulse.exe` —— 主程序（`-p aaxsyspulse-app`，日常开发态）；`target/main-dist/release/` —— 引导打包时的同源产物（审查 847：两条构建路径并存）

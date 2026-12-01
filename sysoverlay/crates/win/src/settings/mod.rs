@@ -48,7 +48,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetCapture, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
@@ -84,7 +84,7 @@ const _: () = assert!(
 use layout::{
     build_pages, content_origin, content_viewport, page_caption, s, CARD_PAD, CARD_RADIUS,
     CAPTION_GAP, CAPTION_H, FOOTNOTE_H,
-    ROW_H, SB_ICON, SB_ICON_TEXT_GAP, SB_ITEM_GAP, SB_ITEM_H,
+    SB_ICON, SB_ICON_TEXT_GAP, SB_ITEM_GAP, SB_ITEM_H,
     SIDEBAR_PAD, SIDEBAR_W,
 };
 use state::pt_in;
@@ -204,8 +204,9 @@ struct SettingsCtx {
     edit: Option<EditState>,
     /// 各指标配置卡的展开态（UI 状态，不落盘）。v4：含 DiskRead/DiskWrite。
     metric_expanded: [bool; N_METRICS],
-    /// 滚轮惯性的滚动速度（px/s），橡胶边界用。
-    scroll_vel: f32,
+    scroll_grab: Option<f32>,
+    scroll_hover: bool,
+    wheel_remainder: i32,
     /// 当前客户区尺寸（WM_SIZE 更新，rebuild_pages 与命中测试用）。
     client_size: (i32, i32),
     /// 侧边栏导航项悬停态（鼠标在侧边栏内时记录命中项下标）。
@@ -239,8 +240,6 @@ struct SettingsCtx {
     page_slide: motion::Spring,
     /// 翻页弹簧：淡入进度（0→1）。
     page_fade: motion::Spring,
-    /// 滚动惯性弹簧（scroll_y 趋近目标）。
-    scroll_spring: motion::Spring,
     /// 上一帧绘制时刻（帧间 dt）。
     last_frame: Instant,
     /// 高精度定时器已提升（timeBeginPeriod 引用计数须配对）。
@@ -271,15 +270,6 @@ struct SettingsCtx {
     /// 弹簧收敛后才触发真正的 rebuild_pages（确保卡槽无空隙）。
     /// v4：含 DiskRead/DiskWrite。
     metric_release: [motion::Spring; N_METRICS],
-    /// 滚动条拖拽状态：`Some(grab)` = 正在拖，`grab` = 按下点相对拇指顶缘的偏移
-    /// （client px）。None = 未在拖。
-    ///
-    /// 拖拽期间**只更新 `pages[page].scroll_y` 一项状态**，不触发任何布局重建：
-    /// 滚动是纯坐标平移，不需要重新排版控件树。旧实现在拖拽路径里会走到
-    /// `rebuild_pages`，一帧的排版加上 SetCapture 下的消息洪泛直接把界面拖死。
-    sb_drag: Option<f32>,
-    /// 鼠标是否悬停在滚动条命中带上（驱动加宽/提亮反馈）。
-    sb_hover: bool,
 }
 
 /// 翻页动画进行中标记（进度由弹簧推进，见 `anim_params`）。
@@ -357,6 +347,33 @@ impl SettingsCtx {
         window::get_config_of(self.overlay)
     }
 
+    fn scrollbar_geometry(&self) -> Option<scrollbar::SbGeom> {
+        let (width, height) = self.client_size;
+        scrollbar::geom(self.dpi, width, height, self.pages[self.page].h)
+    }
+
+    fn scrollbar_hit(&self, point: POINT) -> Option<(scrollbar::SbGeom, scrollbar::SbHit)> {
+        let geometry = self.scrollbar_geometry()?;
+        let offset = geometry.offset_from_scroll(self.pages[self.page].scroll_y);
+        scrollbar::hit_test(&geometry, self.client_size.0, point, offset).map(|hit| (geometry, hit))
+    }
+
+    fn drag_scrollbar(&mut self, mouse_y: i32) -> bool {
+        let Some(grab) = self.scroll_grab else { return false };
+        let Some(geometry) = self.scrollbar_geometry() else { return false };
+        self.scroll_to(scrollbar::scroll_from_drag(&geometry, mouse_y, grab))
+    }
+
+    fn scroll_to(&mut self, position: i32) -> bool {
+        let page = &mut self.pages[self.page];
+        let next = position.clamp(0, scrollbar::max_scroll(self.client_size.1, page.h));
+        if next == page.scroll_y {
+            return false;
+        }
+        page.scroll_y = next;
+        true
+    }
+
     /// 依据当前 cfg 重建页面 + 网格（打开 / 配置结构变化后调用）。
     fn rebuild_pages(&mut self) {
         let t0 = std::time::Instant::now();
@@ -364,6 +381,9 @@ impl SettingsCtx {
             let lang = cfg.lang;
             let dpi = self.dpi;
             let (client_w, client_h) = self.client_size;
+            let focus_id = self.focus.and_then(|index| {
+                self.pages[self.page].widgets.get(index).map(|widget| widget.id)
+            });
             let expand = self.metric_expand_t.map(|sp| sp.x.clamp(0.0, 1.0));
             // 监控项卡顺序：拖动排序期间用预览顺序实时重排，其余用落盘顺序。
             let order = self
@@ -372,6 +392,9 @@ impl SettingsCtx {
                 .map(|d| d.order)
                 .unwrap_or(cfg.metric_order);
             build_pages(&mut self.pages, &cfg, lang, dpi, client_w, &expand, &order);
+            self.focus = focus_id.and_then(|id| {
+                self.pages[self.page].widgets.iter().position(|widget| widget.id == id)
+            });
             let mut grids = Vec::with_capacity(PAGE_COUNT);
             for page in &self.pages {
                 let mut grid =
@@ -384,7 +407,7 @@ impl SettingsCtx {
             self.spatial_grids = grids;
             // 尺寸变化后重新钳制滚动位置，防止悬空
             for p in self.pages.iter_mut() {
-                let max = (p.h - client_h).max(0);
+                let max = scrollbar::max_scroll(client_h, p.h);
                 p.scroll_y = p.scroll_y.clamp(0, max);
             }
             // 过渡弹簧按 (页, 控件 id) 持久化，无需随重排重建。
@@ -595,7 +618,9 @@ fn create_dialog(overlay: HWND) {
             interaction: Interaction::Idle,
             edit: None,
             metric_expanded: [false; N_METRICS],
-            scroll_vel: 0.0,
+            scroll_grab: None,
+            scroll_hover: false,
+            wheel_remainder: 0,
             client_size: (w, h),
             nav_hover: None,
             tracking: false,
@@ -610,7 +635,6 @@ fn create_dialog(overlay: HWND) {
             layout_anim_active: false,
             page_slide: motion::Spring::new(0.0),
             page_fade: motion::Spring::new(1.0),
-            scroll_spring: motion::Spring::new(0.0),
             last_frame: Instant::now(),
             hires: false,
             gfx,
@@ -624,8 +648,6 @@ fn create_dialog(overlay: HWND) {
             card_slide: [motion::Spring::new(0.0); N_METRICS],
             drag_release: None,
             metric_release: [motion::Spring::new(0.0); N_METRICS],
-            sb_drag: None,
-            sb_hover: false,
         };
         ctx.rebuild_pages();
         crate::probe::log(&format!(
@@ -865,40 +887,6 @@ fn card_drag_move(ctx: &mut SettingsCtx, cpt: ContentPt) {
     }
 }
 
-/// 滚动条拖拽中：鼠标 y 直接映射拇指位移 → `scroll_y`（贴手）。
-///
-/// **方向约定**（唯一一处）：鼠标向下 → 位移变大 → `scroll_y` 变大 →
-/// `content_origin` 的 `-scroll_y` 变小 → 内容上移。这与「拖滚动条向下 = 看下面」
-/// 的直觉一致，也就是旧实现写反的那一处。
-///
-/// 越界不夹持，改用橡胶带（拖出轨道会有可拉的阻尼感，松手回弹），
-/// 但**绝不**在拖拽路径里触发布局重建 —— 那是旧实现卡死的直接原因。
-fn scrollbar_drag_scroll(ctx: &mut SettingsCtx, y: i32) {
-    let Some(grab) = ctx.sb_drag else { return };
-    let page = ctx.page;
-    let (win_w, win_h) = ctx.client_size;
-    let Some(g) = scrollbar::geom(ctx.dpi, win_w, win_h, ctx.pages[page].h) else {
-        return;
-    };
-
-    // 鼠标 y → 未夹持的拇指位移
-    let raw_off = scrollbar::offset_from_drag(&g, y, grab);
-    // 位移 → 进度 → scroll_y，越界走橡胶带压缩
-    let vp_h = win_h as f32;
-    let scroll = if raw_off < 0.0 {
-        -motion::rubber_band(-raw_off, vp_h, 0.55)
-    } else if raw_off > g.travel {
-        g.max_scroll + motion::rubber_band(raw_off - g.travel, vp_h, 0.55)
-    } else {
-        g.scroll_from_ratio(g.ratio_from_offset(raw_off))
-    };
-
-    ctx.pages[page].scroll_y = scroll.round() as i32;
-    // 拖拽是精确操作：清零惯性、对齐弹簧，避免动量投射与手指打架。
-    ctx.scroll_vel = 0.0;
-    ctx.scroll_spring.set(ctx.pages[page].scroll_y as f32);
-}
-
 /// 拖拽释放弹簧动画：被拖卡从拖动偏移量（y_off）spring 到 0，
 /// 收敛后清理状态（rebuild 已在 WM_LBUTTONUP 落位起点做过，无空隙）。
 ///
@@ -981,6 +969,9 @@ fn dispatch(ctx: &mut SettingsCtx, action: Action) {
         Action::SetPage(p) => {
             if p != ctx.page {
                 ctx.page = p;
+                ctx.wheel_remainder = 0;
+                ctx.scroll_hover = false;
+                ctx.focus = None;
                 // H3：可中断翻页——仅在非动画中重置弹簧初值；动画中从当前位置续接。
                 if ctx.page_anim.is_none() {
                     ctx.page_slide.set(24.0);
@@ -1068,21 +1059,24 @@ fn dispatch(ctx: &mut SettingsCtx, action: Action) {
             }
         }
         Action::Select(r, i) => {
-            // 横竖布局切换：需要同步切换布局文件，使两份几何/偏移各自独立保留。
+            // 横竖布局各自保留监控项的顺序及偏移。
             if r == CfgRef::Style {
-                let _ = apply_config(ctx, |cfg| {
+                let Some(new) = CfgRef::style_for_selection(i) else { return };
+                if apply_config(ctx, |cfg| {
                     let old = cfg.render_style;
-                    let new = if i == 1 {
-                        aaxsyspulse_core::types::RenderStyle::Vertical
-                    } else {
-                        aaxsyspulse_core::types::RenderStyle::Strip
-                    };
                     if old == new {
                         return false;
                     }
                     crate::config_io::switch_layout_in_place(cfg, old, new);
-                    true
-                });
+                    cfg.render_style == new
+                }) {
+                    if let Some(cfg) = ctx.cfg() {
+                        crate::gdi::fit_window(ctx.overlay, &cfg);
+                    }
+                } else {
+                    set_status(ctx, crate::i18n::t(lang_of(ctx), "LayoutSwitchFailed"));
+                    invalidate_settings();
+                }
                 return;
             }
             let applied = apply_config(ctx, |cfg| {
@@ -1145,8 +1139,6 @@ fn dispatch(ctx: &mut SettingsCtx, action: Action) {
                 invalidate_settings();
             }
         }
-        // 滚轮滚动由 WM_MOUSEWHEEL 直接写 scroll_y（H4：橡胶边界 + 惯性吸附），
-        // 因此不再经 Action::Scroll 中转。
     }
 }
 
@@ -1289,16 +1281,35 @@ fn open_url(ctx: &mut SettingsCtx, url: &str) {
 
 /// Tab 推进焦点（backwards = Shift+Tab）。
 fn focus_advance(ctx: &mut SettingsCtx, backwards: bool) {
-    let n = ctx.pages[ctx.page].widgets.len();
+    let widgets = &ctx.pages[ctx.page].widgets;
+    let n = widgets.len();
     if n == 0 {
+        ctx.focus = None;
         return;
     }
-    ctx.focus = Some(match (ctx.focus, backwards) {
+    let start = match (ctx.focus, backwards) {
         (None, false) => 0,
         (None, true) => n - 1,
         (Some(i), false) => (i + 1) % n,
         (Some(i), true) => (i + n - 1) % n,
-    });
+    };
+    ctx.focus = (0..n)
+        .map(|offset| if backwards { (start + n - offset) % n } else { (start + offset) % n })
+        .find(|&i| {
+            let kind = widgets[i].kind.as_any();
+            !kind.is::<widget::DiagRowWidget>() && !kind.is::<widget::AboutHeaderWidget>()
+        });
+    if let Some(idx) = ctx.focus {
+        let rect = widgets[idx].rect;
+        let current = ctx.pages[ctx.page].scroll_y;
+        let top = s(ctx.dpi, titlebar::TB_H) + s(ctx.dpi, 4);
+        let bottom = ctx.client_size.1 - s(ctx.dpi, 4);
+        if rect.top - current < top {
+            ctx.scroll_to(rect.top - top);
+        } else if rect.bottom - current > bottom {
+            ctx.scroll_to(rect.bottom - bottom);
+        }
+    }
 }
 
 /// Space 触发焦点控件：复用点击路径（控件中心点）。
@@ -1340,12 +1351,16 @@ fn on_hkey(ctx: &mut SettingsCtx, forward: bool) {
             return;
         }
         let cur = match seg.cfg.get(&cfg) {
-            Value::Select(i) => i,
-            Value::SelectOpt(o) => o.unwrap_or(0),
+            Value::Select(i) => Some(i),
+            Value::SelectOpt(o) => o,
             _ => return,
         };
-        let ni = if forward { (cur + 1).min(n - 1) } else { cur.saturating_sub(1) };
-        if ni != cur {
+        let ni = match cur {
+            Some(i) if forward => (i + 1).min(n - 1),
+            Some(i) => i.saturating_sub(1),
+            None => if forward { 0 } else { n - 1 },
+        };
+        if Some(ni) != cur {
             dispatch(ctx, Action::Select(seg.cfg, ni));
         }
     }
@@ -1545,8 +1560,9 @@ fn on_click_plain(ctx: &mut SettingsCtx, idx: usize, pt: ContentPt) {
         if n == 0 {
             return;
         }
-        let seg_w = (w.rect.right - w.rect.left) / n as i32;
-        let i = (((pt.0.x - w.rect.left) / seg_w.max(1)) as usize).min(n - 1);
+        let width = (w.rect.right - w.rect.left).max(1) as usize;
+        let offset = (pt.0.x - w.rect.left).max(0) as usize;
+        let i = (offset * n / width).min(n - 1);
         let mut st = WidgetState::default();
         w.kind.sync(&cfg, &mut st);
         // `has_sel=false`（如显示位置处于「自由定位」）时 selected 退化成 0，
@@ -1753,6 +1769,16 @@ unsafe fn kill_timer(hwnd: HWND, id: usize) {
     }
 }
 
+fn ensure_animation_timer(hwnd: HWND, ctx: &mut SettingsCtx) {
+    if !ctx.hires {
+        unsafe {
+            windows::Win32::Media::timeBeginPeriod(1);
+            start_timer(hwnd, ANIM_TIMER, ANIM_FRAME_MS);
+        }
+        ctx.hires = true;
+    }
+}
+
 // ── 窗口过程 ─────────────────────────────────────────────
 
 // ── settings_wndproc 路由拆分 ───────────────────────────────────
@@ -1837,48 +1863,28 @@ unsafe fn on_wm_exitsizemove(hwnd: HWND, _msg: u32, _wparam: WPARAM, _lparam: LP
         }
 
 unsafe fn on_wm_mousewheel(hwnd: HWND, _msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-            // 仅当光标位于内容区时滚动（侧边栏不接受滚轮）。
-            // 方向约定：滚轮**向前/向上**（raw > 0）→ scroll_y 变小 → 内容下移；
-            // 向后/向下（raw < 0）→ scroll_y 变大 → 内容上移。与 Windows 一致。
-            if let Some(ctx) = ctx_of(hwnd) {
-            let mut sc = POINT {
+    if let Some(ctx) = ctx_of(hwnd) {
+        let mut point = POINT {
             x: (lparam.0 & 0xFFFF) as i16 as i32,
             y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-            };
-            let _ = ScreenToClient(hwnd, &mut sc);
-            let mut cr = RECT::default();
-            let _ = GetClientRect(hwnd, &mut cr);
-            // 拖动卡片/滚动条期间也允许滚轮滚动内容
-            //（滚动条自身的拖拽态下滚轮仍生效，符合「滚轮随手可用」预期）。
-            if in_content(ctx.dpi, cr.right - cr.left, ClientPt(sc)) {
-            let raw = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let d = ctx.dpi;
-            let (_, vp_h) = content_viewport(d, ctx.client_size.0, ctx.client_size.1);
-            let content_h = ctx.pages[ctx.page].h;
-
-            // 一格 = 一拍：把 scroll_y 直接推进一步，**不注入惯性**。
-            //
-            // 旧实现在此写入 `scroll_vel = -delta / 0.033`，而帧循环每帧都用
-            // `motion::project(vel)` 从**当前**位置重新投射目标、且 vel 从不衰减：
-            // 目标每帧再前移 30+px，弹簧一路追到底部/顶部才被 clamp 停住 ——
-            // 表现就是「滚一格，窗口一直滑到底」。
-            // 滚轮是精确输入，与滚动条拖拽同理（见 drag 分支）：清零惯性 +
-            // 对齐弹簧，落点即终点。
-            let step = scrollbar::wheel_step(d);
-            let delta = raw as f32 / 120.0 * step;
-            // 减号：向上滚 → scroll_y 减小（修复旧实现的符号反）。
-            let max = (content_h - vp_h).max(0) as f32;
-            // 末端**硬夹**、不再橡胶回弹：惯性弹簧已不存在，越界量无人拉回，
-            // 若保留 rubber_band 会把 scroll_y 永久停在负数/超界值上。
-            let nv = (ctx.pages[ctx.page].scroll_y as f32 - delta).clamp(0.0, max);
-            ctx.pages[ctx.page].scroll_y = nv.round() as i32;
-            ctx.scroll_vel = 0.0;
-            ctx.scroll_spring.set(ctx.pages[ctx.page].scroll_y as f32);
-            let _ = InvalidateRect(hwnd, None, false);
+        };
+        let _ = ScreenToClient(hwnd, &mut point);
+        if ctx.scroll_grab.is_none() && in_content(ctx.dpi, ctx.client_size.0, ClientPt(point)) {
+            let wheel = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let offset = scrollbar::wheel_delta(ctx.dpi, wheel, &mut ctx.wheel_remainder);
+            let page = &ctx.pages[ctx.page];
+            let next = page.scroll_y - offset;
+            let max = scrollbar::max_scroll(ctx.client_size.1, page.h);
+            if (next <= 0 && wheel > 0) || (next >= max && wheel < 0) {
+                ctx.wheel_remainder = 0;
             }
+            if ctx.scroll_to(next) {
+                let _ = InvalidateRect(hwnd, None, false);
             }
-            LRESULT(0)
         }
+    }
+    LRESULT(0)
+}
 
 unsafe fn on_wm_nchittest(hwnd: HWND, _msg: u32, _wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             // lparam 是**屏幕**坐标，先转客户区坐标（参考 graph.rs / proc_list.rs）。
@@ -1926,6 +1932,21 @@ unsafe fn on_wm_mousemove(hwnd: HWND, _msg: u32, _wparam: WPARAM, lparam: LPARAM
             y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
             });
             if let Some(ctx) = ctx_of(hwnd) {
+            if !ctx.tracking {
+                let mut event = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                ctx.tracking = TrackMouseEvent(&mut event).is_ok();
+            }
+            if ctx.scroll_grab.is_some() {
+                if ctx.drag_scrollbar(pt.0.y) {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                return LRESULT(0);
+            }
             let cpt = pt.to_content(ctx.dpi, ctx.pages[ctx.page].scroll_y);
             // 侧边栏悬停态（用于导航项高亮）
             ctx.nav_hover = if pt.0.x < s(ctx.dpi, SIDEBAR_W) {
@@ -1933,32 +1954,23 @@ unsafe fn on_wm_mousemove(hwnd: HWND, _msg: u32, _wparam: WPARAM, lparam: LPARAM
             } else {
             None
             };
-            // 滚动条拖拽中：贴手滚动（SetCapture 下鼠标 y 直接映射 scroll_y）。
-            // 只改滚动状态 + 请求重绘，不做布局重建 —— 保证拖拽流畅不阻塞。
-            if ctx.sb_drag.is_some() {
-            scrollbar_drag_scroll(ctx, pt.0.y);
-            let _ = InvalidateRect(hwnd, None, false);
-            return LRESULT(0);
+            let scroll_hover = !matches!(
+                ctx.interaction, Interaction::Dragging { .. } | Interaction::Pressing { .. }
+            ) && ctx.card_drag.is_none() && ctx.scrollbar_hit(pt.0).is_some();
+            if scroll_hover != ctx.scroll_hover {
+                ctx.scroll_hover = scroll_hover;
+                let _ = InvalidateRect(hwnd, None, false);
             }
-            // 滚动条悬停态（用于加宽/提亮反馈；仅在标题栏以下探测，避免误触发）
-            if !titlebar::in_title_bar(ctx.dpi, pt.0) {
-            let (win_w, win_h) = ctx.client_size;
-            let content_h = ctx.pages[ctx.page].h;
-            let hot = scrollbar::geom(ctx.dpi, win_w, win_h, content_h)
-            .map(|g| {
-            let offset = g.offset_from_ratio(
-            g.ratio_from_scroll(ctx.pages[ctx.page].scroll_y as f32),
-            );
-            scrollbar::hit_test(&g, win_w, pt.0, offset).is_some()
-            })
-            .unwrap_or(false);
-            if hot != ctx.sb_hover {
-            ctx.sb_hover = hot;
-            let _ = InvalidateRect(hwnd, None, false);
-            }
-            } else if ctx.sb_hover {
-            ctx.sb_hover = false;
-            let _ = InvalidateRect(hwnd, None, false);
+            if scroll_hover {
+                if ctx.tb.over || ctx.tb.hover.is_some() {
+                    ctx.tb.over = false;
+                    ctx.tb.hover = None;
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                if matches!(ctx.interaction, Interaction::Hover { .. }) {
+                    ctx.interaction = Interaction::Idle;
+                }
+                return LRESULT(0);
             }
             // 拖动中：按当前 x 绝对落值（不再累积、不再看 origin）。
             if let Interaction::Dragging { widget: idx, .. } = &ctx.interaction {
@@ -2026,17 +2038,6 @@ unsafe fn on_wm_mousemove(hwnd: HWND, _msg: u32, _wparam: WPARAM, lparam: LPARAM
             ctx.interaction = new_hover.map(|i| Interaction::Hover { widget: i }).unwrap_or(Interaction::Idle);
             let _ = InvalidateRect(hwnd, None, false);
             }
-            if !ctx.tracking {
-            let mut tme = TRACKMOUSEEVENT {
-            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-            dwFlags: TME_LEAVE,
-            hwndTrack: hwnd,
-            dwHoverTime: 0,
-            };
-            if TrackMouseEvent(&mut tme).is_ok() {
-            ctx.tracking = true;
-            }
-            }
             }
             LRESULT(0)
         }
@@ -2047,9 +2048,7 @@ unsafe fn on_wm_mouseleave(hwnd: HWND, _msg: u32, _wparam: WPARAM, _lparam: LPAR
             ctx.tb.over = false;
             ctx.tb.hover = None;
             ctx.nav_hover = None;
-            // 光标离窗：滚动条热态复位（拖拽态不清 —— SetCapture 期间
-            // 鼠标移出窗口仍应继续滚动，离窗只是不再算「悬停」）。
-            ctx.sb_hover = false;
+            ctx.scroll_hover = false;
             // 光标离窗：步进器长按连发停止。
             ctx.stepper_hold = None;
             kill_timer(hwnd, STEPPER_TIMER);
@@ -2110,33 +2109,27 @@ unsafe fn on_wm_lbuttondown(hwnd: HWND, _msg: u32, _wparam: WPARAM, lparam: LPAR
             let _ = InvalidateRect(hwnd, None, false);
             return LRESULT(0);
             }
-            // 2.5) 滚动条（浮于内容之上，先于控件命中）：贴手拖拽 + 轨道点击跳转。
-            // 几何与命中全部走 scrollbar 模块，命中带 = 可见条 + 向内容侧外扩的隐形区。
-            {
-            let win_w = ctx.client_size.0;
-            let win_h = ctx.client_size.1;
-            let content_h = ctx.pages[ctx.page].h;
-            if let Some(g) = scrollbar::geom(ctx.dpi, win_w, win_h, content_h) {
-            let offset = g.offset_from_ratio(
-            g.ratio_from_scroll(ctx.pages[ctx.page].scroll_y as f32),
-            );
-            if let Some(hit) = scrollbar::hit_test(&g, win_w, pt.0, offset) {
-            let grab = match hit {
-            // 拿住拇指：保持按下点相对拇指顶缘的偏移 → 贴手无跳变
-            scrollbar::SbHit::Thumb { grab } => grab,
-            // 点击轨道空白：拇指中心跳到点击处（grab = 半拇指高）
-            scrollbar::SbHit::Track => g.thumb_h / 2.0,
-            };
-            ctx.sb_drag = Some(grab);
-            ctx.sb_hover = true;
-            let _ = SetCapture(hwnd);
-            scrollbar_drag_scroll(ctx, pt.0.y);
-            let _ = InvalidateRect(hwnd, None, false);
-            // 拖拽需要连续重绘：驱动 16ms 主时钟（帧末 animating 会续表）
-            start_timer(hwnd, ANIM_TIMER, ANIM_FRAME_MS);
-            return LRESULT(0);
-            }
-            }
+            if let Some((geometry, hit)) = ctx.scrollbar_hit(pt.0) {
+                let grab = match hit {
+                    scrollbar::SbHit::Thumb { grab } => grab,
+                    scrollbar::SbHit::Track => {
+                        let center = geometry.thumb_h / 2.0;
+                        ctx.scroll_to(scrollbar::scroll_from_drag(&geometry, pt.0.y, center));
+                        center
+                    }
+                };
+                ctx.wheel_remainder = 0;
+                ctx.scroll_hover = true;
+                ctx.tb.over = false;
+                ctx.tb.hover = None;
+                ctx.interaction = Interaction::Idle;
+                let _ = SetCapture(hwnd);
+                if GetCapture() == hwnd {
+                    ctx.scroll_grab = Some(grab);
+                    ensure_animation_timer(hwnd, ctx);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
             }
             // 3) 控件（内容坐标）
             if let Some(idx) = widget_at(ctx, cpt) {
@@ -2259,11 +2252,19 @@ unsafe fn on_wm_lbuttondown(hwnd: HWND, _msg: u32, _wparam: WPARAM, lparam: LPAR
 
 unsafe fn on_wm_lbuttonup(hwnd: HWND, _msg: u32, _wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             if let Some(ctx) = ctx_of(hwnd) {
-            // 滚动条拖拽收尾：SetCapture 随 UP 自动释放；把越界回弹交给弹簧。
-            // 这里显式 ReleaseCapture，避免与后续控件命中共享捕获状态。
-            if ctx.sb_drag.is_some() {
-            ctx.sb_drag = None;
-            let _ = ReleaseCapture();
+            if ctx.scroll_grab.is_some() {
+                let point = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                ctx.drag_scrollbar(point.y);
+                ctx.scroll_grab = None;
+                ctx.scroll_hover = ctx.scrollbar_hit(point).is_some();
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
             }
             // 卡片拖拽排序收尾：moved → 弹簧落位动画；未动 → 按点击处理（展开/收起）。
             // 注意：保留 card_drag（不为 None），这样 paint_page 知道在拖；
@@ -2348,15 +2349,14 @@ unsafe fn on_wm_lbuttonup(hwnd: HWND, _msg: u32, _wparam: WPARAM, lparam: LPARAM
 
 unsafe fn on_wm_capturechanged(hwnd: HWND, _msg: u32, _wparam: WPARAM, _lparam: LPARAM) -> LRESULT {
             if let Some(ctx) = ctx_of(hwnd) {
+            if ctx.scroll_grab.take().is_some() {
+                ctx.scroll_hover = false;
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
             // 捕获丢失（被系统打断/窗口失活）：长按连发与卡片拖拽一并停止。
             ctx.stepper_hold = None;
             kill_timer(hwnd, STEPPER_TIMER);
-            // 滚动条：捕获被夺走时必须清掉拖拽态，否则滚动条会「粘」在
-            // 最后一次鼠标位置、再也响应不了新的按下（表现为滚动条卡死）。
-            if ctx.sb_drag.is_some() {
-            ctx.sb_drag = None;
-            let _ = InvalidateRect(hwnd, None, false);
-            }
             // 若拖拽中被打断：启动落位动画（与正常松手同处理路径）。
             if let Some(d) = ctx.card_drag {
             if d.moved {
@@ -2500,6 +2500,20 @@ unsafe fn on_wm_keydown(hwnd: HWND, _msg: u32, wparam: WPARAM, _lparam: LPARAM) 
             on_hkey(ctx, vk == 0x27);
             let _ = InvalidateRect(hwnd, None, false);
             }
+            0x21..=0x24 if !ctx.is_editing() && ctx.scroll_grab.is_none() => {
+                let current = ctx.pages[ctx.page].scroll_y;
+                let viewport = (ctx.client_size.1 - s(ctx.dpi, titlebar::TB_H)).max(1);
+                let next = match vk {
+                    0x21 => current - viewport,
+                    0x22 => current + viewport,
+                    0x23 => i32::MAX,
+                    _ => 0,
+                };
+                ctx.wheel_remainder = 0;
+                if ctx.scroll_to(next) {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
             // 审查 339：Enter(0x0D) 在 WM_CHAR 分支提交（编辑态）；↑/↓ 键
             // 当前无绑定语义，保持空臂。
             _ => {}
@@ -2577,6 +2591,9 @@ unsafe fn on_wm_diag_click(hwnd: HWND, _msg: u32, _wparam: WPARAM, _lparam: LPAR
         }) {
             ctx.page = page;
             ctx.page_anim = None;
+            ctx.wheel_remainder = 0;
+            ctx.scroll_hover = false;
+            ctx.focus = None;
         }
         dispatch(ctx, Action::Toggle(CfgRef::ShowCpu));
         let _ = InvalidateRect(hwnd, None, false);
@@ -2795,39 +2812,12 @@ fn paint_d2d(hwnd: HWND) -> bool {
     // （实测单帧 ~2.4ms ≈ 单核 10%，是 CPU 占用回退 0.1-0.2%→0.6% 的主因）。
     let release_moving = ctx.drag_release.is_some() && !step_drag_release(ctx, dt);
 
-    // 滚动惯性：动量投射 → 行吸附 → 弹簧趋近（收敛即停）。
-    // 方向约定：scroll_vel 与 scroll_y 同号（正值 = 继续向下滚）。
-    //
-    // ⚠️ 当前**无输入源**会写入非零 scroll_vel：滚轮已改为「一格 = 一拍」的
-    // 离散步进（见 on_wm_mousewheel），拖拽路径也会主动清零。即本分支是
-    // 不可达的休眠代码（审查 346：据实标注），保留是为了将来接入触控板
-    // 惯性手势。若要重新启用，必须先修掉
-    // 「每帧从当前位置重新投射 → 目标一路前移到底」的问题（动量落点应在
-    // 手势结束时**一次性**算定，而不是每帧重算）。
-    if ctx.scroll_vel.abs() > 1.0 {
-        let (_, vp_h) = content_viewport(dpi, ctx.client_size.0, ctx.client_size.1);
-        let page = &mut ctx.pages[ctx.page];
-        let max = (page.h - vp_h).max(0);
-        // 拖拽滚动条期间不做动量投射：手指还在轨道上，惯性会跟手打架。
-        if ctx.sb_drag.is_none() {
-            let projected = motion::project(ctx.scroll_vel);
-            let row = s(dpi, ROW_H) as f32;
-            let raw = (page.scroll_y as f32 + projected).clamp(0.0, max as f32);
-            let snapped = if row > 0.0 { (raw / row).round() * row } else { raw };
-            let target = snapped.clamp(0.0, max as f32);
-            let settled = ctx.scroll_spring.step(target, dt, motion::K_SHEET, motion::C_SHEET);
-            page.scroll_y = ctx.scroll_spring.x.round() as i32;
-            if settled {
-                ctx.scroll_vel = 0.0;
-            }
-        } else {
-            ctx.scroll_vel = 0.0;
-        }
-    }
-
     let (anim_dx, alpha) = anim_params(ctx, dt);
 
     // 字段级不相交借用：闭包只捕获 pages/交互快照，与 &mut ctx.gfx 无重叠。
+    let scroll_geometry = ctx.scrollbar_geometry();
+    let scroll_dragging = ctx.scroll_grab.is_some();
+    let scroll_hover = ctx.scroll_hover;
     let pages = &ctx.pages;
     let page_idx = ctx.page;
     let scroll_y = pages[page_idx].scroll_y;
@@ -2848,8 +2838,6 @@ fn paint_d2d(hwnd: HWND) -> bool {
     let nav_t = ctx.nav_sel.x;
     // 瞬态状态提示文案（窗口层绘制，不随内容滚动）。
     let status_msg = ctx.status.as_ref().map(|(s, _)| s.clone());
-    // 滚动条热态：悬停命中带 **或** 正在拖拽 —— 两者都给加宽/提亮反馈。
-    let sb_hot = ctx.sb_hover || ctx.sb_drag.is_some();
     // 置 true 表示本帧仍有未收敛的过渡弹簧 → 需再请求一帧。
     let mut anim_active = false;
 
@@ -2870,7 +2858,12 @@ fn paint_d2d(hwnd: HWND) -> bool {
         paint_sidebar(&pc, gfx, page_idx, nav_hover, nav_t);
 
         // 内容区（翻页动画：水平滑入）。先裁到视口，再平移绘制。
-        let clip = RectF::new(ox as f32, 0.0, (ox + vp_w) as f32, win_h as f32);
+        let clip = RectF::new(
+            ox as f32,
+            s(dpi, titlebar::TB_H) as f32,
+            (ox + vp_w) as f32,
+            win_h as f32,
+        );
         unsafe {
             rt.PushAxisAlignedClip(
                 &clip.d2d(),
@@ -2904,14 +2897,6 @@ fn paint_d2d(hwnd: HWND) -> bool {
         gfx.reset_transform(rt);
         unsafe { rt.PopAxisAlignedClip() };
 
-        // 滚动条（内容溢出时显示，浮于内容之上）。
-        // sb_offset 由 scroll_y 经几何换算得到（正值向下），绘制/命中同源。
-        let sb_offset = scrollbar::geom(dpi, win_w, win_h, pages[page_idx].h)
-            .map(|g| g.offset_from_ratio(g.ratio_from_scroll(scroll_y as f32)))
-            .unwrap_or(0.0);
-        paint_scrollbar(
-            &pc, gfx, sb_offset, sb_hot, pages[page_idx].h,
-        );
         // 窗口控制按钮（右上角，浮于内容区之上，不占布局高度）
         paint_window_controls(&pc, gfx, tb);
 
@@ -2922,7 +2907,7 @@ fn paint_d2d(hwnd: HWND) -> bool {
                 let pad = s(dpi, 12) as f32;
                 let h = s(dpi, 26) as f32;
                 let w = tw + 2.0 * pad;
-                let margin = s(dpi, 14) as f32;
+                let margin = s(dpi, layout::CONTENT_PAD_X) as f32;
                 let r = RectF::new(
                     win_w as f32 - margin - w,
                     win_h as f32 - margin - h,
@@ -2938,6 +2923,9 @@ fn paint_d2d(hwnd: HWND) -> bool {
         if faded {
             gfx.pop_fade(rt);
         }
+        if let Some(geometry) = scroll_geometry {
+            paint_scrollbar(&pc, gfx, &geometry, scroll_y, scroll_hover, scroll_dragging);
+        }
     });
     // 帧探针：每 64 帧采样一次耗时（避免日志风暴）；失败帧每次都打（低频且关键）。
     static PAINT_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2945,7 +2933,7 @@ fn paint_d2d(hwnd: HWND) -> bool {
     // H2/H3/H4：仍有未收敛动画 → 维持 ANIM_TIMER(16ms) 主时钟直画下一帧。
     // 动画期间提升系统时钟精度到 1ms（SetTimer 粒度默认 15.6ms，不提升则
     // 16ms 表实际抖到 ~31ms）；收敛即停表并恢复，防引用计数泄漏与空转烧 CPU。
-    // 拖拽态（滑杆/卡片/滚动条/按压）同样续表：交互即时反馈不能依赖
+    // 拖拽态（滑杆/卡片/按压）同样续表：交互即时反馈不能依赖
     // WM_PAINT（最低优先级，会被持续 mousemove 无限推迟 → 视觉冻结）。
     // 滚动条**悬停**不续表：热态是离散状态，靠 InvalidateRect 单次重绘即可，
     // 若纳入会变成「鼠标停在滚动条上就 60fps 空转」。
@@ -2957,18 +2945,14 @@ fn paint_d2d(hwnd: HWND) -> bool {
         && (anim_active
             || moving
             || ctx.page_anim.is_some()
-            || ctx.scroll_vel.abs() > 1.0
             || slide_moving
             || release_moving
             || ctx.card_drag.is_some()
-            || ctx.sb_drag.is_some()
-            || interaction_dragging);    if animating && !ctx.hires {
-        unsafe {
-            windows::Win32::Media::timeBeginPeriod(1);
-            start_timer(hwnd, ANIM_TIMER, 16);
-        }
-        ctx.hires = true;
-    } else if !animating && ctx.hires {
+            || scroll_dragging
+            || interaction_dragging);
+    if animating {
+        ensure_animation_timer(hwnd, ctx);
+    } else if ctx.hires {
         unsafe {
             kill_timer(hwnd, ANIM_TIMER);
             windows::Win32::Media::timeEndPeriod(1);
@@ -3158,47 +3142,32 @@ fn paint_sidebar(
     }
 }
 
-/// 浮动滚动条：仅当内容高于视口时显示。
-///
-/// 几何与坐标换算全部委托 [`scrollbar`] 模块（唯一真值来源），本函数只负责
-/// 把几何「画出来」：轨道 + 拇指。`sb_offset` 是拇指位移（正值向下），
-/// 由 `SettingsCtx` 从 `scroll_y` 换算后传入 —— 绘制侧不再碰 `scroll_y` 的符号。
-#[allow(clippy::too_many_arguments)]
 fn paint_scrollbar(
     pc: &PaintCtx,
     gfx: &mut Gfx,
-    sb_offset: f32,
-    sb_hot: bool,
-    content_h: i32,
+    geometry: &scrollbar::SbGeom,
+    scroll_y: i32,
+    hover: bool,
+    dragging: bool,
 ) {
-    let rt = pc.rt;
-    let t = pc.theme;
-    let dpi = pc.dpi;
-    let win_w = pc.win_w;
-    let win_h = pc.win_h;
-
-    let Some(g) = scrollbar::geom(dpi, win_w, win_h, content_h) else {
-        return;
-    };
-
-    // 轨道：常态极淡（存在感只够暗示可滚动），悬停/拖拽时抬亮。
-    let track_a = if sb_hot { 0.16 } else { 0.08 };
-    let (tl, tt, tr, tb) = g.track_rect(win_w);
+    let hot = hover || dragging;
+    let high_contrast = motion::high_contrast();
+    let (left, top, right, bottom) = geometry.track_rect(pc.win_w);
+    let track = c(pc.theme, pc.theme.secondary).with_alpha(if hot { 0.16 } else { 0.08 });
     gfx.fill_round(
-        rt,
-        RectF::new(tl, tt, tr, tb),
-        g.w * 0.5,
-        c(t, t.secondary).with_alpha(track_a),
+        pc.rt, RectF::new(left, top, right, bottom), (right - left) / 2.0, track,
     );
 
-    // 拇指：悬停/拖拽加宽 + 提亮，给「抓到了」的即时反馈。
-    let (l, top, r, bottom) = g.thumb_rect(win_w, sb_offset, sb_hot);
-    let thumb_a = if sb_hot { 0.80 } else { 0.55 };
+    let offset = geometry.offset_from_scroll(scroll_y);
+    let (left, top, right, bottom) = geometry.thumb_rect(pc.win_w, offset, hot);
+    let thumb = if high_contrast {
+        c(pc.theme, pc.theme.label)
+    } else {
+        let opacity = if dragging { 0.9 } else if hover { 0.78 } else { 0.55 };
+        c(pc.theme, pc.theme.secondary).with_alpha(opacity)
+    };
     gfx.fill_round(
-        rt,
-        RectF::new(l, top, r, bottom),
-        (r - l) * 0.5,
-        c(t, t.secondary).with_alpha(thumb_a),
+        pc.rt, RectF::new(left, top, right, bottom), (right - left) / 2.0, thumb,
     );
 }
 
@@ -3255,16 +3224,26 @@ fn paint_page(
         true,
     );
     let sy_ = ty + s(dpi, layout::TITLE_H + layout::TITLE_SUB_GAP) as f32;
-    gfx.text(
-        rt,
-        page.subtitle,
-        caption,
-        400,
-        HAlign::Leading,
-        RectF::new(title_l, sy_, title_r, sy_ + s(dpi, layout::SUB_H) as f32),
-        c(t, t.secondary),
-        true,
-    );
+    if !page.subtitle.is_empty() {
+        let rect = RectF::new(title_l, sy_, title_r, sy_ + s(dpi, layout::SUB_H) as f32);
+        unsafe {
+            rt.PushAxisAlignedClip(
+                &rect.d2d(),
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+        gfx.text(
+            rt,
+            page.subtitle,
+            caption,
+            400,
+            HAlign::Leading,
+            rect,
+            c(t, t.secondary),
+            true,
+        );
+        unsafe { rt.PopAxisAlignedClip() };
+    }
 
     // 绘制顺序：被拖卡最后绘制（浮于其余卡之上，可覆盖相邻卡）。
     let mut paint_order: Vec<usize> = (0..page.cards.len()).collect();
@@ -3305,7 +3284,9 @@ fn paint_page(
             card.rect.right as f32 + ox,
             (card.rect.top - s(dpi, CAPTION_GAP)) as f32 + oy,
         );
-        gfx.text(rt, card.caption, caption, 400, HAlign::Leading, cap, c(t, t.secondary), true);
+        if !card.caption.is_empty() {
+            gfx.text(rt, card.caption, caption, 600, HAlign::Leading, cap, c(t, t.secondary), true);
+        }
 
         // 圆角卡片
         let card_rect = RectF::from_i32(card.rect.left, card.rect.top, card.rect.right, card.rect.bottom)
@@ -3341,7 +3322,7 @@ fn paint_page(
                 if let Some(above) = card.rows.get(ri.wrapping_sub(1)).filter(|_| ri > 0) {
                 let above_hint = above.hint_text.is_some() || above.hint2.is_some();
                 let ly = row_top - layout::divider_rise(dpi, above_hint);
-                gfx.line(rt, text_l, ly, text_r, ly, c(t, t.secondary).with_alpha(0.35), 1.0);
+                    gfx.line(rt, text_l, ly, text_r, ly, c(t, t.card_stroke), 1.0);
                 }
             }
             if !row.label.is_empty() {

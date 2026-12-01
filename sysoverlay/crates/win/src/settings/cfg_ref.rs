@@ -70,8 +70,7 @@ impl CfgRef {
             CfgRef::Topmost => Value::Bool(cfg.topmost),
             CfgRef::Opacity => Value::Num(cfg.normal_opacity as f64),
             CfgRef::NetMode => Value::Select(match cfg.net_mode { NetMode::Both => 0, NetMode::Down => 1, NetMode::Up => 2 }),
-            // 审查 174：与 set 侧三变体对称（Classic=0）。
-            CfgRef::Style => Value::Select(match cfg.render_style { RenderStyle::Classic => 0, RenderStyle::Strip => 1, RenderStyle::Vertical => 2 }),
+            CfgRef::Style => Value::Select(usize::from(cfg.render_style == RenderStyle::Vertical)),
             CfgRef::RenderEngine => Value::Select(if cfg.render_engine == RenderEngine::D2d { 1 } else { 0 }),
             CfgRef::Lang => Value::Select(cfg.lang as usize),
             CfgRef::PowerEnabled => Value::Bool(cfg.power_enabled),
@@ -135,9 +134,15 @@ impl CfgRef {
             (CfgRef::Topmost, v) => {  match v { Value::Bool(x) => { cfg.topmost = x; true } _ => { eprintln!("[CfgRef] 类型错配: Topmost <- {:?}", v); false }  } },
             (CfgRef::Opacity, v) => {  match v { Value::Num(x) => { cfg.normal_opacity = (x as u32).clamp(0, 100) as u8; true } _ => { eprintln!("[CfgRef] 类型错配: Opacity <- {:?}", v); false }  } },
             (CfgRef::NetMode, v) => {  match v { Value::Select(i) => { match i { 0 => { cfg.net_mode = NetMode::Both; true } 1 => { cfg.net_mode = NetMode::Down; true } 2 => { cfg.net_mode = NetMode::Up; true } _ => false } } _ => { eprintln!("[CfgRef] 类型错配: NetMode <- {:?}", v); false }  } },
-            (CfgRef::Style, v) => {  match v { Value::Select(i) => { // 审查 174：Classic 显式处理 —— 原先把 0 写回 Strip，
-                  // 经 get(0=Classic 分段)→set 的读改写会静默丢失 Classic。
-                  match i { 0 => { cfg.render_style = RenderStyle::Classic; true } 1 => { cfg.render_style = RenderStyle::Strip; true } 2 => { cfg.render_style = RenderStyle::Vertical; true } _ => false } } _ => { eprintln!("[CfgRef] 类型错配: Style <- {:?}", v); false }  } },
+            (CfgRef::Style, Value::Select(i)) => {
+                let Some(style) = Self::style_for_selection(i) else { return false };
+                cfg.render_style = style;
+                true
+            },
+            (CfgRef::Style, v) => {
+                eprintln!("[CfgRef] 类型错配: Style <- {:?}", v);
+                false
+            },
             (CfgRef::RenderEngine, v) => {  match v { Value::Select(i) => { // 审查 175：越界统一回落 false（与 Lang 口径一致），不再静默兜底默认值。
                   match i { 0 => { cfg.render_engine = RenderEngine::Gdi; true } 1 => { cfg.render_engine = RenderEngine::D2d; true } _ => false } } _ => { eprintln!("[CfgRef] 类型错配: RenderEngine <- {:?}", v); false }  } },
             (CfgRef::Lang, v) => {  match v { Value::Select(i) => { match i { 0 => { cfg.lang = Lang::En; true } 1 => { cfg.lang = Lang::Zh; true } _ => false } } _ => { eprintln!("[CfgRef] 类型错配: Lang <- {:?}", v); false }  } },
@@ -193,6 +198,16 @@ pub enum CfgRef {
     MetricLabel(usize), MetricValue(usize), MetricValueAuto(usize),
 }
 
+impl CfgRef {
+    pub(super) fn style_for_selection(index: usize) -> Option<RenderStyle> {
+        match index {
+            0 => Some(RenderStyle::Strip),
+            1 => Some(RenderStyle::Vertical),
+            _ => None,
+        }
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -243,6 +258,7 @@ mod tests {
             (CfgRef::MetricGap, Value::Num(40.0)),
             (CfgRef::LabelValueGap, Value::Num(30.0)),
             (CfgRef::MetricFont(2), Value::Num(18.0)),
+            (CfgRef::Style, Value::Select(0)),
             (CfgRef::Style, Value::Select(1)),
             (CfgRef::MemUnit, Value::Select(1)),
             (CfgRef::Lang, Value::Select(1)),
@@ -289,7 +305,7 @@ mod tests {
                 c.render_style = RenderStyle::Classic;
                 assert_eq!(CfgRef::Style.get(&c), Value::Select(0));
                 c.render_style = RenderStyle::Vertical;
-                assert_eq!(CfgRef::Style.get(&c), Value::Select(2));
+                assert_eq!(CfgRef::Style.get(&c), Value::Select(1));
                 // RenderEngine 越界档位不再兜底成默认
                 assert!(!CfgRef::RenderEngine.set(&mut c, Value::Select(7)));
                 assert!(!CfgRef::MemUnit.set(&mut c, Value::Select(7)));

@@ -18,10 +18,15 @@ use aaxsyspulse_core::sampler::SamplerDiag;
 use arc_swap::ArcSwap;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetDC, GetDeviceCaps, InvalidateRect,
-    ReleaseDC, ValidateRect, HORZRES, PAINTSTRUCT, VERTRES,
+    BeginPaint, EndPaint, GetDC, GetDeviceCaps, GetMonitorInfoW, HMONITOR, InvalidateRect,
+    MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ReleaseDC, ValidateRect, HORZRES,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, PAINTSTRUCT, VERTRES,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -30,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW,
     LoadCursorW, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SWP_NOSIZE,
-     SW_HIDE, SW_SHOW, WM_MOUSEACTIVATE,
+    SW_HIDE, SW_SHOWNOACTIVATE, WM_MOUSEACTIVATE,
     WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
     WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
     GetCursorPos,
@@ -41,125 +46,168 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 // ── 全屏检测 ──────────────────────────────────────────────
 
-/// SHQueryUserNotificationState 查询结果：应用程序在通知状态下的运行级别。
-///
-/// 取值必须与 Windows SDK `QUERY_USER_NOTIFICATION_STATE` 严格一致：
-/// `1`=NOT_PRESENT `2`=BUSY `3`=RUNNING_D3D_FULL_SCREEN `4`=PRESENTATION_MODE
-/// `5`=ACCEPTS_NOTIFICATIONS（**普通桌面**）`6`=QUIET_TIME `7`=APP。
-///
-/// ⚠️ 回归教训：曾把 3/4 误写成 5/8 —— 于是「普通桌面（=5）」被判成 D3D 全屏，
-/// 悬浮窗一在桌面上就被自动隐藏，采样线程随之 park（功耗 / 综合占用停更）。
-#[allow(dead_code)]
-const QUNS_NOT_PRESENT: u32 = 1;
-/// 有应用程序在全屏运行（D3D 独占全屏）。
-const QUNS_RUNNING_D3D_FULL_SCREEN: u32 = 3;
-/// 应用程序以演示模式运行。
-const QUNS_PRESENTATION_MODE: u32 = 4;
+/// 全屏只影响与前台应用处于同一显示器的悬浮窗。
+fn is_foreground_fullscreen(overlay: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowThreadProcessId,
+        IsIconic, IsZoomed, WS_CAPTION,
+    };
 
-#[link(name = "shell32")]
-extern "system" {
-    fn SHQueryUserNotificationState(pState: *mut u32) -> windows::Win32::Foundation::WIN32_ERROR;
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.is_invalid()
+            || foreground == GetShellWindow()
+            || !IsWindowVisible(foreground).as_bool()
+            || IsIconic(foreground).as_bool()
+        {
+            return false;
+        }
+
+        let mut process = 0;
+        GetWindowThreadProcessId(foreground, Some(&mut process));
+        if process == std::process::id() {
+            return false;
+        }
+
+        let monitor = MonitorFromWindow(overlay, MONITOR_DEFAULTTONEAREST);
+        if MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) != monitor {
+            return false;
+        }
+        let Some(screen) = monitor_rect(monitor) else { return false };
+
+        let mut class = [0u16; 32];
+        let len = GetClassNameW(foreground, &mut class) as usize;
+        if matches!(
+            String::from_utf16_lossy(&class[..len]).as_str(),
+            "WorkerW" | "Progman" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            return false;
+        }
+
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            foreground, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), size_of::<u32>() as u32,
+        ).is_ok() && cloaked != 0 {
+            return false;
+        }
+
+        let style = GetWindowLongPtrW(foreground, GWL_STYLE) as u32;
+        if style & WS_CAPTION.0 == WS_CAPTION.0
+            || (style & WS_THICKFRAME.0 != 0 && IsZoomed(foreground).as_bool())
+        {
+            return false;
+        }
+
+        // DWM 返回实际可见边框，排除 GetWindowRect 包含的透明缩放边。
+        let mut frame = RECT::default();
+        if DwmGetWindowAttribute(
+            foreground, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut frame as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        ).is_err() && !GetWindowRect(foreground, &mut frame).as_bool() {
+            return false;
+        }
+        covers_screen(frame, screen)
+    }
 }
 
-/// 检测前台窗口是否全屏。
-///
-/// 首先调用 `SHQueryUserNotificationState`，若返回 `QUNS_RUNNING_D3D_FULL_SCREEN`
-/// 或 `QUNS_PRESENTATION_MODE` 则认为全屏；否则再比较前台窗口矩形与
-/// **整个显示器矩形**（rcMonitor，处理无边框全屏可能不触发 API 的情况）。
-///
-/// 返回 `true` 表示当前前台应用处于全屏状态。
-fn is_foreground_fullscreen() -> bool {
-    unsafe {
-        // 方法一：SHQueryUserNotificationState
-        let mut state: u32 = 0;
-        if SHQueryUserNotificationState(&mut state).is_ok()
-            && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)
-        {
-            crate::probe::log("is_foreground_fullscreen: API says fullscreen");
-            return true;
-        }
+fn covers_screen(frame: RECT, screen: RECT) -> bool {
+    // 允许 DPI 换算造成的一个像素取整误差，四条边都必须覆盖整屏。
+    const PIXEL_TOLERANCE: i32 = 1;
+    frame.left <= screen.left + PIXEL_TOLERANCE
+        && frame.top <= screen.top + PIXEL_TOLERANCE
+        && frame.right >= screen.right - PIXEL_TOLERANCE
+        && frame.bottom >= screen.bottom - PIXEL_TOLERANCE
+}
 
-        // 方法二：前台窗口矩形 vs 整个显示器矩形（备选：无边框全屏）
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowRect, GWL_STYLE, WS_CAPTION,
-        };
-        use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST, GetMonitorInfoW};
+#[cfg(test)]
+mod fullscreen_tests {
+    use super::*;
 
-        let fg_hwnd = GetForegroundWindow();
-        if fg_hwnd.is_invalid() || fg_hwnd == GetShellWindow() {
-            return false;
-        }
+    #[test]
+    fn fullscreen_requires_coverage_of_all_four_edges() {
+        let screen = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        assert!(covers_screen(screen, screen));
+        assert!(covers_screen(RECT { left: -1919, ..screen }, screen));
+        assert!(!covers_screen(RECT { bottom: 1040, ..screen }, screen));
+        assert!(!covers_screen(RECT { left: -1915, right: 5, ..screen }, screen));
+        assert!(!covers_screen(RECT { left: 0, right: 1920, ..screen }, screen));
+    }
 
-        // 启动时 Explorer 的桌面宿主也可能成为前台窗口并覆盖整屏。
-        let mut class = [0u16; 16];
-        let len = GetClassNameW(fg_hwnd, &mut class) as usize;
-        let class_name = String::from_utf16_lossy(&class[..len]);
-        if class_name == "WorkerW" || class_name == "Progman" {
-            return false;
-        }
+    #[test]
+    fn auto_hide_debounces_and_respects_manual_hide() {
+        let mut visibility = OverlayVisibility::default();
+        let now = Instant::now();
+        let stable = now + FULLSCREEN_SETTLE_TIME;
+        visibility.update_fullscreen(true, true, now);
+        assert!(visibility.should_show());
+        visibility.update_fullscreen(true, false, now);
+        visibility.update_fullscreen(true, true, stable);
+        assert!(visibility.should_show());
+        visibility.update_fullscreen(true, true, stable + FULLSCREEN_SETTLE_TIME);
+        assert!(!visibility.should_show());
+        visibility.manually_hidden = true;
+        visibility.update_fullscreen(false, false, stable + FULLSCREEN_SETTLE_TIME);
+        assert!(!visibility.should_show());
+        visibility.manually_hidden = false;
+        assert!(visibility.should_show());
+    }
+}
 
-        // 跳过悬浮窗自身
-        let my_hwnd = find_overlay_hwnd().unwrap_or_default();
-        if fg_hwnd == my_hwnd {
-            return false;
-        }
+#[derive(Default)]
+struct OverlayVisibility {
+    manually_hidden: bool,
+    fullscreen_hidden: bool,
+    fullscreen_change_since: Option<Instant>,
+}
 
-        let mut fg_rect = RECT::default();
-        if GetWindowRect(fg_hwnd, &mut fg_rect).is_err() {
-            return false;
-        }
-
-        // 跳过最小化窗口
-        if fg_rect.left == fg_rect.right || fg_rect.top == fg_rect.bottom {
-            return false;
-        }
-
-        // 获取前台窗口所在显示器
-        let hmon = MonitorFromWindow(fg_hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut mi = windows::Win32::Graphics::Gdi::MONITORINFOEXW::default();
-        mi.monitorInfo.cbSize = std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFOEXW>() as u32;
-        if !GetMonitorInfoW(hmon, &mut mi as *mut _ as *mut _).as_bool() {
-            return false;
-        }
-
-        // 必须与整个显示器矩形（rcMonitor）而非工作区（rcWork）比对：
-        // 最大化窗口恰好覆盖工作区（ratio=1.00）但盖不住任务栏——用工作区
-        // 比对会把「最大化浏览器」误判成全屏（2026-09-14 日志实测大量
-        // ratio=1.00 误触发，悬浮窗随之莫名隐藏/恢复）；真全屏覆盖整个显示器。
-        let mon = mi.monitorInfo.rcMonitor;
-        let mon_w = mon.right - mon.left;
-        let mon_h = mon.bottom - mon.top;
-        let fg_w = fg_rect.right - fg_rect.left;
-        let fg_h = fg_rect.bottom - fg_rect.top;
-
-        let overlap = (
-            (fg_rect.left.max(mon.left) .. fg_rect.right.min(mon.right)).len() as i32,
-            (fg_rect.top.max(mon.top) .. fg_rect.bottom.min(mon.bottom)).len() as i32,
-        );
-
-        let overlap_ratio = if fg_w > 0 && fg_h > 0 && mon_w > 0 && mon_h > 0 {
-            (overlap.0 as f64 / mon_w as f64).min(overlap.1 as f64 / mon_h as f64)
+impl OverlayVisibility {
+    fn update_fullscreen(&mut self, enabled: bool, fullscreen: bool, now: Instant) {
+        if !enabled || fullscreen == self.fullscreen_hidden {
+            self.fullscreen_change_since = None;
+            if !enabled {
+                self.fullscreen_hidden = false;
+            }
         } else {
-            0.0
-        };
-
-        let mut is_full = overlap_ratio > 0.99 && fg_w >= mon_w && fg_h >= mon_h;
-        // 任务栏自动隐藏时 rcWork == rcMonitor，仅凭矩形区分不了最大化与
-        // 无边框全屏：最大化窗口保有 WS_CAPTION（无边框全屏没有），再挡一道。
-        if is_full {
-            let style = GetWindowLongPtrW(fg_hwnd, GWL_STYLE.0) as u32;
-            if style & WS_CAPTION.0 != 0 {
-                is_full = false;
+            let since = self.fullscreen_change_since.get_or_insert(now);
+            if now.duration_since(*since) >= FULLSCREEN_SETTLE_TIME {
+                self.fullscreen_hidden = fullscreen;
+                self.fullscreen_change_since = None;
             }
         }
-        if is_full {
-            crate::probe::log(&format!(
-                "is_foreground_fullscreen: rect check fullscreen (ratio={:.2})",
-                overlap_ratio
-            ));
-        }
-        is_full
     }
+
+    fn should_show(&self) -> bool {
+        !self.manually_hidden && !self.fullscreen_hidden
+    }
+}
+
+/// 在 UI 线程统一应用托盘和全屏的显隐决定，显示时唤醒采样。
+fn sync_overlay_visibility(hwnd: HWND) {
+    let Some(show) = (unsafe { get_state_ptr(hwnd).as_ref() }).map(|s| s.visibility.should_show()) else {
+        return;
+    };
+    if unsafe { IsWindowVisible(hwnd) }.as_bool() == show {
+        return;
+    }
+    unsafe { let _ = ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE }); }
+    if show {
+        poke_sampler("overlay-show");
+        if let Some(cfg) = get_config_of(hwnd) {
+            crate::render_thread::request(hwnd, &cfg);
+        }
+    }
+}
+
+fn refresh_fullscreen_visibility(hwnd: HWND) {
+    let Some(state) = (unsafe { get_state_ptr(hwnd).as_mut() }) else { return };
+    let enabled = state.cfg.fullscreen_auto_hide;
+    if enabled && (state.dragging || session_locked()) {
+        state.visibility.fullscreen_change_since = None;
+        return;
+    }
+    let fullscreen = enabled && is_foreground_fullscreen(hwnd);
+    state.visibility.update_fullscreen(enabled, fullscreen, Instant::now());
+    sync_overlay_visibility(hwnd);
 }
 
 /// Per-window mutable state, stored in GWLP_USERDATA.
@@ -177,6 +225,7 @@ struct ThreadState {
     /// 鼠标是否在窗口内（hover 模式点亮用）。
     hovered: bool,
     tray_registered: bool,
+    visibility: OverlayVisibility,
     /// 缓存的窗口像素尺寸（P1-10）：尺寸变化（WM_SIZE/WM_DISPLAYCHANGE）时更新，
     /// 渲染每帧读缓存而非跨进程 `GetWindowRect`。0 表示尚未缓存。
     /// 审查 145：**AtomicI32** —— UI 线程（WM_SIZE/WM_DISPLAYCHANGE）写、
@@ -198,6 +247,7 @@ impl ThreadState {
             resize_mode: false,
             hovered: false,
             tray_registered: false,
+            visibility: OverlayVisibility::default(),
             win_w: AtomicI32::new(0),
             win_h: AtomicI32::new(0),
         }
@@ -205,10 +255,6 @@ impl ThreadState {
 }
 
 /// 本进程悬浮窗 HWND 缓存（0 = 未知）。
-///
-/// `find_overlay_hwnd` 的快路径：全屏自动隐藏开启时，1s 定时器每秒都会调用它，
-/// 旧实现每次都 `EnumWindows` 遍历**全部**顶层窗口 + 逐窗 `GetClassNameW` ——
-/// 浏览器多进程/多开应用时是 UI 线程上的可观周期开销（与 0.03% CPU 目标冲突）。
 static OVERLAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 // ─── Shared snapshot (sampling thread → UI thread) ───────────────────
@@ -361,6 +407,7 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_PAINT: u32 = 0x000F;
 const WM_SIZE: u32 = 0x0005;
 const WM_ERASEBKGND: u32 = 0x0014;
@@ -483,10 +530,9 @@ static SESSION_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 /// 全屏检测定时器 ID。
 const FULLSCREEN_TIMER_ID: usize = 16;
+const FULLSCREEN_POLL_MS: u32 = 250;
+const FULLSCREEN_SETTLE_TIME: Duration = Duration::from_millis(200);
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
-
-/// 上一帧是否处于全屏状态（用于边沿检测）。
-static WAS_FULLSCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 采样线程查询：会话是否处于锁定状态（锁屏安全桌面不显示悬浮窗，采样纯烧 CPU）。
 pub fn session_locked() -> bool {
@@ -551,10 +597,11 @@ unsafe fn wndproc_inner(
                 // 记录**屏幕坐标**基准（客户区坐标会随窗口移动而漂移，
                 // 拖动用客户区坐标会形成反馈环导致窗口振荡/拖不远）。
                 let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                state.drag_start = pt;
                 let mut rect = RECT::default();
-                let _ = GetWindowRect(hwnd, &mut rect);
+                if GetCursorPos(&mut pt).is_err() || !GetWindowRect(hwnd, &mut rect).as_bool() {
+                    return LRESULT(0);
+                }
+                state.drag_start = pt;
                 state.win_start = POINT { x: rect.left, y: rect.top };
                 state.dragging = true;
                 let _ = SetCapture(hwnd);
@@ -574,13 +621,13 @@ unsafe fn wndproc_inner(
 
                 if state.dragging {
                     let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
+                    if GetCursorPos(&mut pt).is_err() {
+                        return LRESULT(0);
+                    }
                     let new_x = state.win_start.x + (pt.x - state.drag_start.x);
                     let new_y = state.win_start.y + (pt.y - state.drag_start.y);
-                    // 拖动中不 clamp——让窗口自由跟随光标，避免每帧 clamp
-                    // 产生的"光标与窗口相对位移失同步"导致的卡顿/弹跳。
-                    // 释放时会统一做一次安全钳制（见 WM_LBUTTONUP）。
-                    let _ = SetWindowPos(
+                    // 拖动中让窗口原样跟随光标。
+                    if SetWindowPos(
                         hwnd,
                         None,
                         new_x,
@@ -588,8 +635,9 @@ unsafe fn wndproc_inner(
                         0,
                         0,
                         SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-                    );
-                    state.pos_dirty = true;
+                    ).is_ok() {
+                        state.pos_dirty = true;
+                    }
                 }
             }
             LRESULT(0)
@@ -607,13 +655,16 @@ unsafe fn wndproc_inner(
             LRESULT(0)
         }
 
-        WM_LBUTTONUP => {
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
             if let Some(state) = get_state_ptr(hwnd).as_mut() {
+                if msg == WM_CAPTURECHANGED && !state.dragging {
+                    return LRESULT(0);
+                }
                 state.dragging = false;
                 let mut changed = false;
                 if state.pos_dirty || state.size_dirty {
-                    // 释放时统一做一次安全钳制（WM_MOUSEMOVE 拖动中刻意不 clamp）。
-                    if let Some(rect) = clamp_window_into_view(hwnd, false) {
+                    // 窗口完全离开所有显示器时才找回；贴边和跨屏位置照原样保存。
+                    if let Some(rect) = recover_offscreen_window(hwnd) {
                         if state.pos_dirty {
                             state.cfg.window_pos = Some((rect.left, rect.top));
                             changed = true;
@@ -637,7 +688,9 @@ unsafe fn wndproc_inner(
                     crate::config_io::save_config_async(&state.cfg);
                 }
             }
-            let _ = ReleaseCapture();
+            if msg == WM_LBUTTONUP {
+                let _ = ReleaseCapture();
+            }
             // SetCapture 期间 WM_MOUSELEAVE 不触发；释放后重新登记，
             // 让系统立即评估鼠标是否还在窗口上（若不在会立刻补发 WM_MOUSELEAVE）。
             track_mouse_leave(hwnd);
@@ -653,9 +706,7 @@ unsafe fn wndproc_inner(
         // WM_LBUTTONUP 在该循环中不会到达，必须在循环结束后落盘。
         WM_EXITSIZEMOVE => {
             if let Some(state) = get_state_ptr(hwnd).as_mut() {
-                // 标题栏拖动 / 边框缩放同样做一次钳制，
-                // 否则窗口可以被完全拖出显示器（再也抓不回来）。
-                if let Some(rect) = clamp_window_into_view(hwnd, false) {
+                if let Some(rect) = recover_offscreen_window(hwnd) {
                     state.cfg.window_pos = Some((rect.left, rect.top));
                     state.cfg.window_size =
                         Some((rect.right - rect.left, rect.bottom - rect.top));
@@ -714,9 +765,8 @@ unsafe fn wndproc_inner(
                 return LRESULT(0);
             }
 
-            // 全屏检测定时器（1s 间隔）：检测前台窗口是否全屏，触发隐藏/恢复。
+            // 检测同屏全屏；Explorer 尚未就绪时也借此重试托盘注册。
             if _wparam.0 == FULLSCREEN_TIMER_ID {
-                // Explorer 尚未就绪时，下一次 tick 再尝试注册。
                 let state = get_state_ptr(hwnd);
                 if state.as_ref().is_some_and(|s| !s.tray_registered)
                     && !windows::Win32::UI::WindowsAndMessaging::GetShellWindow().is_invalid()
@@ -726,36 +776,7 @@ unsafe fn wndproc_inner(
                         state.tray_registered = registered;
                     }
                 }
-                let cfg = get_state_ptr(hwnd)
-                    .as_ref()
-                    .map(|s| s.cfg);
-                let enabled = cfg
-                    .map(|c| c.fullscreen_auto_hide)
-                    .unwrap_or(false);
-
-                let is_full = enabled && is_foreground_fullscreen();
-                let was_full = WAS_FULLSCREEN.load(Ordering::Relaxed);
-
-                if is_full != was_full {
-                    WAS_FULLSCREEN.store(is_full, Ordering::Relaxed);
-                    if is_full {
-                        // 进入全屏 → 隐藏悬浮窗
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                        crate::probe::log("fullscreen: hiding overlay");
-                    } else {
-                        // 退出全屏 → 恢复悬浮窗
-                        let _ = ShowWindow(hwnd, SW_SHOW);
-                        // 唤醒采样线程：隐藏期间到期的 sleep 醒来后，它会阻塞在
-                        // 「不可见 → 等待 resume」上；本路径漏发信号曾导致采样
-                        // 永久冻结（2026-09-14 实测：20:44 起数值停更 3 小时）。
-                        poke_sampler("fullscreen-restore");
-                        // 恢复时立即渲染一帧
-                        if let Some(state) = get_state_ptr(hwnd).as_ref() {
-                            crate::render_thread::request(hwnd, &state.cfg);
-                        }
-                        crate::probe::log("fullscreen: restoring overlay");
-                    }
-                }
+                refresh_fullscreen_visibility(hwnd);
 
 
 
@@ -809,15 +830,10 @@ unsafe fn wndproc_inner(
             let mouse = (lparam.0 & 0xFFFF) as u32;
             match mouse {
                 WM_LBUTTONUP => {
-                    let visible = IsWindowVisible(hwnd).as_bool();
-                    if !visible {
-                        // E1：唤醒采样线程（事件驱动，不再依赖其隐藏轮询）
-                        poke_sampler("tray-show");
-                        if let Some(state) = get_state_ptr(hwnd).as_ref() {
-                            crate::render_thread::request(hwnd, &state.cfg);
-                        }
+                    if let Some(state) = get_state_ptr(hwnd).as_mut() {
+                        state.visibility.manually_hidden = IsWindowVisible(hwnd).as_bool();
+                        sync_overlay_visibility(hwnd);
                     }
-                    let _ = ShowWindow(hwnd, if visible { SW_HIDE } else { SW_SHOW });
                 }
                 WM_RBUTTONUP => {
                     if let Some(cmd) = crate::menu::show_tray_menu(hwnd) {
@@ -848,6 +864,11 @@ unsafe fn wndproc_inner(
                 crate::probe::log("WM_RECONFIG processed (invalidated + force-full)");
                 publish_schedule_cfg(&state.cfg);
                 crate::render_thread::request(hwnd, &state.cfg);
+                if !state.cfg.fullscreen_auto_hide
+                    && (state.visibility.fullscreen_hidden || state.visibility.fullscreen_change_since.is_some())
+                {
+                    refresh_fullscreen_visibility(hwnd);
+                }
             } else {
                 crate::probe::log("WM_RECONFIG: no state");
             }
@@ -912,7 +933,7 @@ unsafe fn wndproc_inner(
 
         // 自愈：显示变化 → 重建 DIB 缓存（屏幕 DC 可能改变）+ 直接重画一帧
         WM_DISPLAYCHANGE => {
-            let _ = clamp_window_into_view(hwnd, true);
+            let _ = recover_offscreen_window(hwnd);
             crate::proc_gpu::invalidate_topology();
             crate::gdi::invalidate_dib_cache();
             // 显示器变化可能改变窗口尺寸/位置 → 使尺寸缓存失效，下次渲染重新取（P1-10）
@@ -1016,10 +1037,9 @@ unsafe fn wndproc_inner(
         // 第二次手动启动时，由主实例决定恢复悬浮窗还是打开设置。
         WM_OPEN_SETTINGS => {
             if _wparam.0 != 0 && !IsWindowVisible(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                poke_sampler("second-instance-show");
-                if let Some(state) = get_state_ptr(hwnd).as_ref() {
-                    crate::render_thread::request(hwnd, &state.cfg);
+                if let Some(state) = get_state_ptr(hwnd).as_mut() {
+                    state.visibility.manually_hidden = false;
+                    sync_overlay_visibility(hwnd);
                 }
             } else {
                 crate::settings::open_settings(hwnd);
@@ -1161,6 +1181,7 @@ fn reload_config_and_refresh(hwnd: HWND) {
     crate::gdi::force_full_refresh();
     publish_schedule_cfg(&new_cfg);
     crate::render_thread::request(hwnd, &new_cfg);
+    refresh_fullscreen_visibility(hwnd);
 }
 
 /// 读取悬浮窗当前尺寸（缓存；未缓存或窗口未就绪时回退到 `GetWindowRect` 并写回缓存）。
@@ -1320,8 +1341,6 @@ pub fn apply_click_through(hwnd: HWND, on: bool) {
 
 /// 把悬浮窗贴到指定屏幕角（报告 §5 Corner：0=右上 1=右下 2=左上 3=左下）。
 pub fn snap_overlay_to_corner(hwnd: HWND, corner: u8) {
-    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOZORDER, SWP_NOACTIVATE};
-    const MARGIN: i32 = 0;
     unsafe {
         let mut r = RECT::default();
         if !GetWindowRect(hwnd, &mut r).as_bool() {
@@ -1341,13 +1360,13 @@ pub fn snap_overlay_to_corner(hwnd: HWND, corner: u8) {
         let w = r.right - r.left;
         let h = r.bottom - r.top;
         let (x, y) = match corner {
-            0 => (rc.right - w - MARGIN, rc.top + MARGIN),                 // 右上
-            1 => (rc.right - w - MARGIN, rc.bottom - h - MARGIN),          // 右下
-            2 => (rc.left + MARGIN, rc.top + MARGIN),                      // 左上
-            3 => (rc.left + MARGIN, rc.bottom - h - MARGIN),               // 左下
+            0 => (rc.right - w, rc.top),
+            1 => (rc.right - w, rc.bottom - h),
+            2 => (rc.left, rc.top),
+            3 => (rc.left, rc.bottom - h),
             other => {
                 crate::probe::log(&format!("snap_overlay_to_corner: invalid corner {other} -> bottom-left"));
-                (rc.left + MARGIN, rc.bottom - h - MARGIN)
+                (rc.left, rc.bottom - h)
             }
         };
         let sp = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1360,16 +1379,16 @@ pub fn snap_overlay_to_corner(hwnd: HWND, corner: u8) {
 
 /// 取最近显示器的完整矩形，保留副屏的坐标原点。
 fn monitor_rect_at(pt: POINT) -> Option<RECT> {
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    monitor_rect(unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) })
+}
+
+fn monitor_rect(monitor: HMONITOR) -> Option<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
     };
     unsafe {
-        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        GetMonitorInfoW(hmon, &mut mi).as_bool().then_some(mi.rcMonitor)
+        GetMonitorInfoW(monitor, &mut info).as_bool().then_some(info.rcMonitor)
     }
 }
 
@@ -1388,40 +1407,27 @@ fn get_screen_size() -> (i32, i32) {
     }
 }
 
-/// 钳制时窗口至少留在显示器内的像素数（保证还能抓到它）。
-const MIN_VISIBLE: i32 = 40;
-
-/// 把位置收进「离窗口中心最近的显示器」的可见范围内。
-///
-/// 用 `MonitorFromPoint(TONEAREST)` 而不是主屏矩形 / 虚拟桌面矩形：
-/// - 主屏矩形（`get_screen_size` 来自 `GetDC(None)`，只是主显示器）会把
-///   合法停在副屏的位置拉回主屏；
-/// - 副屏常在主屏左侧/上方，坐标为**负值且合法**，不能用 `max(0, …)` 夹掉。
-///
-/// 启动与显示器变化要求窗口完整落在一台显示器内，手动拖放只保证至少 `MIN_VISIBLE` 像素可见。
-fn clamp_to_visible(x: i32, y: i32, w: i32, h: i32, fully_visible: bool) -> (i32, i32) {
-    let center = POINT {
-        x: x.saturating_add(w / 2),
-        y: y.saturating_add(h / 2),
+/// 保留所有与显示器相交的位置，只找回完全离开桌面的窗口。
+fn recover_offscreen_position(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    let rect = RECT {
+        left: x,
+        top: y,
+        right: x.saturating_add(w),
+        bottom: y.saturating_add(h),
     };
-    let Some(rc) = monitor_rect_at(center) else { return (x, y) };
-    if fully_visible {
-        return (
-            x.clamp(rc.left, (rc.right - w).max(rc.left)),
-            y.clamp(rc.top, (rc.bottom - h).max(rc.top)),
-        );
+    if !unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) }.is_invalid() {
+        return (x, y);
     }
-    let visible_w = MIN_VISIBLE.min(w).min(rc.right - rc.left);
-    let visible_h = MIN_VISIBLE.min(h).min(rc.bottom - rc.top);
+    let nearest = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
+    let Some(screen) = monitor_rect(nearest) else { return (x, y) };
     (
-        x.clamp(rc.left - w + visible_w, rc.right - visible_w),
-        y.clamp(rc.top - h + visible_h, rc.bottom - visible_h),
+        x.clamp(screen.left, (screen.right - w).max(screen.left)),
+        y.clamp(screen.top, (screen.bottom - h).max(screen.top)),
     )
 }
 
-/// 拖动 / 缩放结束后做一次安全钳制（兑现 `WM_MOUSEMOVE` 里"释放时统一钳制"的承诺）。
-/// 返回钳制后的窗口矩形；取不到矩形时返回 `None`，调用方沿用旧值。
-fn clamp_window_into_view(hwnd: HWND, fully_visible: bool) -> Option<RECT> {
+/// 返回窗口的实际位置，供拖动或缩放结束后保存。
+fn recover_offscreen_window(hwnd: HWND) -> Option<RECT> {
     let mut rect = RECT::default();
     unsafe {
         if !GetWindowRect(hwnd, &mut rect).as_bool() {
@@ -1430,7 +1436,7 @@ fn clamp_window_into_view(hwnd: HWND, fully_visible: bool) -> Option<RECT> {
     }
     let w = rect.right - rect.left;
     let h = rect.bottom - rect.top;
-    let (x, y) = clamp_to_visible(rect.left, rect.top, w, h, fully_visible);
+    let (x, y) = recover_offscreen_position(rect.left, rect.top, w, h);
     if x != rect.left || y != rect.top {
         unsafe {
             // 审查 376：钳制失败返回 None —— 原先把钳制坐标写回 rect 让调用方
@@ -1446,7 +1452,7 @@ fn clamp_window_into_view(hwnd: HWND, fully_visible: bool) -> Option<RECT> {
             )
             .is_err()
             {
-                crate::probe::log("window: clamp SetWindowPos failed -> keep old rect");
+                crate::probe::log("window: offscreen recovery SetWindowPos failed");
                 return None;
             }
         }
@@ -1537,9 +1543,7 @@ impl OverlayWindow {
             (strip_w, strip_h)
         };
 
-        // 历史保存的位置可能因为拔掉副屏 / 改分辨率而完全落到显示器外，
-        // 悬浮窗没有任务栏入口，一旦出屏就再也拖不回来 —— 启动时先钳一次。
-        let (pos_x, pos_y) = clamp_to_visible(pos_x, pos_y, win_w, win_h, true);
+        let (pos_x, pos_y) = recover_offscreen_position(pos_x, pos_y, win_w, win_h);
 
         let mut ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         if state.cfg.topmost {
@@ -1646,10 +1650,10 @@ impl OverlayWindow {
         // 由 WM_PAINT 分支在 state 就绪后重试。
         let _ = unsafe { InvalidateRect(hwnd, None, false) };
 
-        // 启动全屏检测定时器（1s 间隔；审查 381：判返回值）。
+        // 启动全屏检测定时器。
         unsafe {
             use windows::Win32::UI::WindowsAndMessaging::SetTimer;
-            if SetTimer(hwnd, FULLSCREEN_TIMER_ID as _, 1000, None) == 0 {
+            if SetTimer(hwnd, FULLSCREEN_TIMER_ID, FULLSCREEN_POLL_MS, None) == 0 {
                 crate::probe::log("window: fullscreen timer SetTimer failed");
             }
         }

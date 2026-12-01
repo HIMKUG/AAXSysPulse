@@ -44,8 +44,8 @@ pub const MIN_H: i32 = 460;
 pub const MAX_W: i32 = 1400;
 pub const MAX_H: i32 = 1000;
 
-/// 侧边栏（固定宽，不随窗口拉伸；报告 §2：SIDEBAR_W = 190）。
-pub const SIDEBAR_W: i32 = 190;
+/// 侧边栏固定宽度，给右侧标签和控件留出空间。
+pub const SIDEBAR_W: i32 = 160;
 pub const SIDEBAR_PAD: i32 = 8;
 pub const SB_ITEM_H: i32 = 34;
 pub const SB_ITEM_GAP: i32 = 2;
@@ -54,7 +54,7 @@ pub const SB_ICON_TEXT_GAP: i32 = 10;
 
 /// 内容区。
 pub const CONTENT_PAD_X: i32 = 20;
-pub const CONTENT_PAD_TOP: i32 = 20;
+pub const CONTENT_PAD_TOP: i32 = 28;
 /// 内容区最大宽度（报告 B-04：内容区 620 DIP，超出不拉伸）。
 pub const CONTENT_MAX_W: i32 = 620;
 /// 卡片间距（用户反馈：加大 CPU/内存/GPU 各栏之间的间距）。
@@ -66,8 +66,8 @@ pub const METRIC_CARD_GAP: i32 = 14;
 pub const TITLE_H: i32 = 30;
 pub const TITLE_SUB_GAP: i32 = 4;
 pub const SUB_H: i32 = 16;
-/// 副标题 → 第一张卡（或其分组标题）。
-pub const SUB_CARD_GAP: i32 = 14;
+/// 页标题块至第一张卡或分组标题。
+pub const HEADER_GAP: i32 = 16;
 
 // ── 间距刻度（4px 基准，全页统一取用） ───────────────────
 //
@@ -118,26 +118,13 @@ pub const WIDGET_H: i32 = 24;
 /// 实际绘制时按各自几何钳位（半径不超过短边一半，见 `gfx_d2d::RectF::rounded`），
 /// 因此胶囊、圆形控件（开关轨道、滚动条拇指、侧边栏胶囊）不受影响。
 /// 生效点在 `gfx_d2d::Gfx::set_global_radius`（绘制前逐帧按 DPI 写入）。
-pub const RADIUS: i32 = 30;
+pub const RADIUS: i32 = 12;
 /// 卡片圆角。与全局圆角同源（卡片是最主要的圆角面）。
 pub const CARD_RADIUS: i32 = RADIUS;
 pub const LABEL_W: i32 = 120;
 pub const TOGGLE_W: i32 = 40;
 pub const VALUEBOX_W: i32 = 64;
 pub const FOOTNOTE_H: i32 = 60;
-/// 滚动条**可见**宽度（逻辑 px）。3px 时代用户根本抓不住，
-/// 这里给到 12px —— 既符合 Windows「细滚动条」观感，也够手指/指针稳定命中。
-pub const SCROLLBAR_W: i32 = 12;
-/// 滚动条**命中**宽度（逻辑 px）。可见宽度之外再向内容侧外扩，
-/// 形成一条隐形但可点的「抓取带」（Apple HIG 建议最小 20pt 命中目标）。
-pub const SCROLLBAR_HIT_W: i32 = 20;
-/// 悬停/拖拽时拇指扩张到的宽度（逻辑 px）：状态反馈 + 进一步降低抓取难度。
-pub const SCROLLBAR_W_HOT: i32 = 16;
-/// 滚动条距窗口右缘/上下缘的内缩（逻辑 px）。
-pub const SCROLLBAR_INSET: i32 = 4;
-/// 拇指最小高度（逻辑 px）：内容极长时拇指仍要有可抓的实体。
-pub const SCROLLBAR_MIN_THUMB: i32 = 40;
-
 /// **统一控件列**：分段 / 滑杆 / 色板等「大控件」右对齐到同一条右边缘（操作边缘），
 /// 且左侧只在必要时向左扩（窗口变宽时控件不跟着无限拉长）。
 pub const CTRL_W: i32 = 300;
@@ -938,35 +925,34 @@ fn page_diag(
     ux: &Ux,
     groups: &mut Vec<Group>,
 ) {
-    // ── 诊断：每采样器的状态 +Unavailable(--) 原因 ──
-    // 诊断页不需要状态控件，只读展示，控件 id 从 600 开始。
+    let status_l = ux.widget_r - ((ux.widget_r - ux.rows_l) / 2.0).min(184.0);
     groups.push((
-        ux.tr("GrpDiagnostics"),
+        "",
         vec![
             row_def(
                 ux.tr("LblDiagCpu"),
-                Some(ux.tr("HintDiagCpu")),
-                vec![ux.item(600, Box::new(DiagRowWidget::new(aaxsyspulse_core::sampler::SamplerId::Cpu, ux.lang)), ux.rows_l, ux.widget_r, false)],
+                None,
+                vec![ux.item(600, Box::new(DiagRowWidget::new(SamplerId::Cpu, ux.lang)), status_l, ux.widget_r, false)],
             ),
             row_def(
                 ux.tr("LblDiagMem"),
-                Some(ux.tr("HintDiagMem")),
-                vec![ux.item(601, Box::new(DiagRowWidget::new(SamplerId::Memory, ux.lang)), ux.rows_l, ux.widget_r, false)],
+                None,
+                vec![ux.item(601, Box::new(DiagRowWidget::new(SamplerId::Memory, ux.lang)), status_l, ux.widget_r, false)],
             ),
             row_def(
                 ux.tr("LblDiagGpu"),
-                Some(ux.tr("HintDiagGpu")),
-                vec![ux.item(602, Box::new(DiagRowWidget::new(SamplerId::Gpu, ux.lang)), ux.rows_l, ux.widget_r, false)],
+                None,
+                vec![ux.item(602, Box::new(DiagRowWidget::new(SamplerId::Gpu, ux.lang)), status_l, ux.widget_r, false)],
             ),
             row_def(
                 ux.tr("LblDiagNet"),
-                Some(ux.tr("HintDiagNet")),
-                vec![ux.item(603, Box::new(DiagRowWidget::new(SamplerId::Net, ux.lang)), ux.rows_l, ux.widget_r, false)],
+                None,
+                vec![ux.item(603, Box::new(DiagRowWidget::new(SamplerId::Net, ux.lang)), status_l, ux.widget_r, false)],
             ),
             row_def(
                 ux.tr("LblDiagPower"),
-                Some(ux.tr("HintDiagPower")),
-                vec![ux.item(604, Box::new(DiagRowWidget::new(SamplerId::Power, ux.lang)), ux.rows_l, ux.widget_r, false)],
+                None,
+                vec![ux.item(604, Box::new(DiagRowWidget::new(SamplerId::Power, ux.lang)), status_l, ux.widget_r, false)],
             ),
         ],
         None,
@@ -1048,7 +1034,7 @@ pub fn build_pages(
     let rows_r = card_r - CARD_PAD as f32;
     // 标签列 / 控件列。控件右缘 = 行区右缘 → 与左侧标签内缩同值（左右对称）。
     let widget_r = rows_r;
-    let widget_l = rows_l + LABEL_W as f32;
+    let widget_l = rows_l + ((rows_r - rows_l) * 0.4).max(LABEL_W as f32);
     let ctrl_l = widget_l.max(widget_r - CTRL_W as f32);
 
     // 行构建辅助（几何 + 语言 + 控件构造）。
@@ -1064,7 +1050,7 @@ pub fn build_pages(
             2 => tr("PgMetricsSub"),
             3 => tr("PgWindowSub"),
             4 => tr("PgPerfSub"),
-            5 => tr("PgDiag"),
+            5 => "",
             _ => tr("AboutDesc"),
         };
 
@@ -1082,8 +1068,10 @@ pub fn build_pages(
         }
 
         // ── 组装：页标题块 + 分组卡（浮点逻辑 y 游标） ──
-        let mut y: f32 =
-            CONTENT_PAD_TOP as f32 + (TITLE_H + TITLE_SUB_GAP + SUB_H + SUB_CARD_GAP) as f32;
+        let mut y = (CONTENT_PAD_TOP + TITLE_H + HEADER_GAP) as f32;
+        if !page.subtitle.is_empty() {
+            y += (TITLE_SUB_GAP + SUB_H) as f32;
+        }
         // 上一张卡与本次累计的间距（page.h 计算时扣除，避免尾部多留一个间距）。
         let mut last_gap: i32 = 0;
         for (caption, rows, foot, gap) in groups {
@@ -1096,16 +1084,14 @@ pub fn build_pages(
             let rows_top = card_top + CARD_PAD as f32;
             let mut ry: f32 = 0.0;
             let mut out_rows: Vec<Row> = Vec::with_capacity(rows.len());
-            // 行间分隔线：**有标题的分组卡**内部，行与行之间画一条细线（用户反馈：
-            // 各行的说明文字与下一行标签粘在一起，加线后工整）。
-            // 无标题分组 = 监控项独立卡（每项一卡），不画内部分隔；
-            // 小字说明行（hint_only）与其上一行是一体，两侧都不画线。
+            // 分组卡和诊断列表用分隔线。小字说明行与上一行之间留白。
+            let grouped = !caption.is_empty() || p == 5;
             let want_div: Vec<bool> = rows
                 .iter()
                 .enumerate()
                 .map(|(ri, rd)| {
                     let prev_hint = ri == 0 || rows[ri - 1].hint_only;
-                    !caption.is_empty() && ri > 0 && !rd.hint_only && !prev_hint
+                    grouped && ri > 0 && !rd.hint_only && !prev_hint
                 })
                 .collect();
             for (ri, rd) in rows.into_iter().enumerate() {
@@ -1190,6 +1176,26 @@ mod spacing_tests {
         // [0,1,2,6,3,4,5,0,0] 是第三份非法默认顺序（重复 0、缺 7/8）。
         build_pages(&mut pages, &cfg, Lang::Zh, D, 900, &[expand; N_METRICS], &cfg.metric_order);
         pages
+    }
+
+    #[test]
+    fn diagnostics_have_one_heading_and_an_aligned_status_column() {
+        let cfg = Config::default();
+        for dpi in [96, 144, 192] {
+            let mut pages = Default::default();
+            build_pages(&mut pages, &cfg, Lang::En, dpi, s(dpi, MIN_W), &[0.0; N_METRICS], &cfg.metric_order);
+            let page = &pages[5];
+            assert!(page.subtitle.is_empty());
+            let card = &page.cards[0];
+            assert!(card.caption.is_empty());
+            assert_eq!(card.rows.len(), 5);
+            for (index, row) in card.rows.iter().enumerate() {
+                assert_eq!(row.divider, index != 0);
+                let status = page.widgets[row.widgets[0]].rect;
+                assert!(status.left > card.rect.left + s(dpi, CARD_PAD + LABEL_W));
+                assert_eq!(status.right, card.rect.right - s(dpi, CARD_PAD));
+            }
+        }
     }
 
     /// 行高 = 控件带 + 说明带（与 `RowDef::height` 同源，这里按 Row 的数据复算）。

@@ -1,4 +1,4 @@
-//! Apple 流体动效：弹簧积分、动量投射、橡胶边界、系统可访问性探测。
+//! Apple 流体动效：弹簧积分、系统可访问性探测。
 //!
 //! 参数取自 apple-design `spring-param-ref.md`（Apple WWDC 官方值）：
 //! 常规 UI ζ=1.0 / response=0.4s；面板与手势 ζ=0.8 / response=0.3s。
@@ -54,21 +54,6 @@ impl Spring {
         self.x = x;
         self.v = 0.0;
     }
-}
-
-/// Apple 官方动量投射（decelerationRate = 0.998）。
-/// 给定当前速度（px/s），返回吸附终点相对当前位置的位移量。
-pub fn project(initial_velocity: f32) -> f32 {
-    (initial_velocity / 1000.0) * 0.998 / (1.0 - 0.998)
-}
-
-/// 橡胶边界：越界 `overshoot` 时实际可移动的距离（对数压缩）。
-/// 越界越多，位移增量越小，呈现「拉扯回弹」手感而非硬截断。
-pub fn rubber_band(overshoot: f32, dimension: f32, coeff: f32) -> f32 {
-    if overshoot <= 0.0 || dimension <= 0.0 {
-        return 0.0;
-    }
-    (1.0 - 1.0 / (overshoot * coeff / dimension + 1.0)) * dimension
 }
 
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -197,24 +182,5 @@ mod tests {
         let mut b = Spring::new(0.0);
         b.step(1.0, f32::NAN, K_UI, C_UI);
         assert!(b.x.is_finite() && b.v.is_finite(), "NaN dt 不得污染弹簧");
-        // project 单调 + 上限钳位已由 rubber_band/project 公式覆盖；
-        // project(0) 恒 0、负速度给负位移（单调性两向）。
-        assert_eq!(project(0.0), 0.0);
-        assert!(project(-500.0) < 0.0);
-        assert!(project(2000.0) > project(1000.0));
-    }
-
-    #[test]
-    fn rubber_band_is_compressive() {
-        // 越界越多，位移增量越小（二阶差分递减）。
-        let d1 = rubber_band(10.0, 400.0, 0.55);
-        let d2 = rubber_band(20.0, 400.0, 0.55);
-        assert!(d2 > d1, "越界位移应单调增");
-        assert!(d2 - d1 < d1, "增量必须递减（橡胶感）");
-    }
-
-    #[test]
-    fn projected_endpoint_grows_with_velocity() {
-        assert!(project(2000.0) > project(1000.0));
     }
 }

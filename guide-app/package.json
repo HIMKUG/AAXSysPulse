@@ -1,7 +1,7 @@
 {
   "name": "aaxsyspulse-guide",
   "private": true,
-  "version": "0.7.1",
+  "version": "0.7.2",
   "type": "module",
   "description": "AAXSysPulseC 引导程序（14 页拆分方案 · Liquid Glass 设计）",
   "scripts": {

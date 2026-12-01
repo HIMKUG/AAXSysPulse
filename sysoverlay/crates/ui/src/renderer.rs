@@ -142,10 +142,6 @@ pub const SLOT_PCT1: u32 = 6;
 pub const SLOT_GB: u32 = 7;
 pub const SLOT_RATE: u32 = 8;
 pub const SLOT_POWER: u32 = 5;
-/// 左右内边距（像素）。
-pub const PAD_X: i32 = 8;
-/// 上下内边距（像素）。
-pub const PAD_Y: i32 = 6;
 /// 磁盘行数值槽位（`XXX.XGB/s` 最长 9 字符；审查 487：两个分支与测试共用一份）。
 pub const DISK_SLOT: u32 = 9;
 
@@ -272,6 +268,11 @@ pub fn sig_pad(shadow: bool, outline: bool) -> i32 {
     } else {
         0
     }
+}
+
+/// 悬浮窗边缘仅给已开启的文字效果预留绘制空间。
+fn overlay_inset(cfg: &Config) -> i32 {
+    sig_pad(cfg.text_shadow, cfg.text_outline)
 }
 
 /// 构造一个文字 cell 的绘制指令 + 内容指纹。
@@ -1003,10 +1004,11 @@ fn off_v_span(rows: &[MetricRow]) -> (i32, i32) {
     (top, bottom)
 }
 
-/// 横版自然宽度：PAD + Σ(label + gap + slot)（项间加 metric_gap）+ PAD。
+/// 横版自然宽度包含指标、间距、配置偏移和文字效果。
 fn strip_natural_w_rows(rows: &[MetricRow], cfg: &Config) -> i32 {
     let (left, right) = off_h_span(rows);
-    let mut natural = PAD_X + left;
+    let inset = overlay_inset(cfg);
+    let mut natural = inset + left;
     for (i, row) in rows.iter().enumerate() {
         if i > 0 {
             natural += cfg.metric_gap as i32;
@@ -1016,14 +1018,14 @@ fn strip_natural_w_rows(rows: &[MetricRow], cfg: &Config) -> i32 {
         // 裁掉——拖「名称↔数值间距」时网速整段被裁，看起来就是"间距不生效"。
         natural += row.label_w + row.label_value_gap + row.value_w.max(row.slot_w);
     }
-    natural + PAD_X + right
+    natural + inset + right
 }
 
 /// 整条内容高度（像素）：最大字号 + 上下内边距（含偏移外扩）。
-fn strip_h_rows(rows: &[MetricRow]) -> i32 {
+fn strip_h_rows(rows: &[MetricRow], cfg: &Config) -> i32 {
     let max_scale = rows.iter().map(|r| r.scale).fold(0.0, f32::max);
     let (top, bottom) = off_v_span(rows);
-    PAD_Y * 2 + (16.0 * max_scale).ceil() as i32 + top + bottom
+    overlay_inset(cfg) * 2 + (16.0 * max_scale).ceil() as i32 + top + bottom
 }
 
 impl Renderer for StripRenderer {
@@ -1037,7 +1039,7 @@ impl Renderer for StripRenderer {
         let rows = build_rows(snap, cfg);
         let rows = rows.as_slice();
         if rows.is_empty() {
-            return (PAD_X * 2, PAD_Y * 2, Vec::new());
+            return (0, 0, Vec::new());
         }
 
         // 所有指标共享一条基线（垂直居中），各自字号独立缩放
@@ -1047,10 +1049,11 @@ impl Renderer for StripRenderer {
         // 偏移外扩：内容左缘 / 上缘各让出外扩量，保证负偏移不被窗口边缘裁掉。
         let (off_l, _off_r) = off_h_span(rows);
         let (off_t, off_b) = off_v_span(rows);
-        let y = ((h - glyph_h - off_t - off_b) / 2).max(PAD_Y) + off_t;
+        let inset = overlay_inset(cfg);
+        let y = ((h - glyph_h - off_t - off_b) / 2).max(inset) + off_t;
 
         let mut cells: Vec<CellSig> = Vec::with_capacity(rows.len() * 2);
-        let mut x = PAD_X + off_l;
+        let mut x = inset + off_l;
         for (i, row) in rows.iter().enumerate() {
             if i > 0 {
                 x += cfg.metric_gap as i32;
@@ -1072,7 +1075,7 @@ impl Renderer for StripRenderer {
             x += row.label_w + row.label_value_gap + row.value_w.max(row.slot_w);
         }
 
-        (strip_natural_w_rows(rows, cfg), h.max(strip_h_rows(rows)), cells)
+        (strip_natural_w_rows(rows, cfg), h.max(strip_h_rows(rows, cfg)), cells)
     }
 
     fn hash_from_cells(&self, cells: &[CellSig], cfg: &Config, w: i32, h: i32, alpha: u8) -> u64 {
@@ -1082,7 +1085,7 @@ impl Renderer for StripRenderer {
     fn natural_size(&self, cfg: &Config) -> (i32, i32) {
         let snap = Snapshot::placeholder(0);
         let rows = build_rows(&snap, cfg);
-        (strip_natural_w_rows(rows.as_slice(), cfg), strip_h_rows(rows.as_slice()))
+        (strip_natural_w_rows(rows.as_slice(), cfg), strip_h_rows(rows.as_slice(), cfg))
     }
 }
 
@@ -1109,11 +1112,12 @@ fn vertical_natural_rows(rows: &[MetricRow], cfg: &Config) -> (i32, i32) {
     let line_h = visible_rows(cfg);
     let (off_l, off_r) = off_h_span(rows);
     let (off_t, off_b) = off_v_span(rows);
-    let mut max_w = PAD_X * 2;
-    let mut total_h = PAD_Y * 2 + off_t + off_b;
+    let inset = overlay_inset(cfg);
+    let mut max_w = inset * 2;
+    let mut total_h = inset * 2 + off_t + off_b;
     for (i, row) in rows.iter().enumerate() {
         // 同 strip：实测宽度可能超过槽位（Net 双向），取 max 防右缘裁切
-        max_w = max_w.max(PAD_X + row.label_w + row.label_value_gap + row.value_w.max(row.slot_w) + PAD_X);
+        max_w = max_w.max(inset * 2 + row.label_w + row.label_value_gap + row.value_w.max(row.slot_w));
         total_h += (line_h * row.scale).ceil() as i32;
         if i < rows.len().saturating_sub(1) {
             total_h += cfg.metric_gap as i32;
@@ -1133,7 +1137,7 @@ impl Renderer for VerticalRenderer {
         let rows = build_rows(snap, cfg);
         let rows = rows.as_slice();
         if rows.is_empty() {
-            return (PAD_X * 2, PAD_Y * 2, Vec::new());
+            return (0, 0, Vec::new());
         }
 
         // 数值统一右对齐到最宽行（竖版可读性：各行数值列对齐）。
@@ -1144,12 +1148,13 @@ impl Renderer for VerticalRenderer {
         let (off_l, _off_r) = off_h_span(rows);
         let (off_t, _off_b) = off_v_span(rows);
         // 内容左缘（偏移外扩后）；数值右对齐到「内容基准宽」右缘，再各自加 value_dx。
-        let origin_l = PAD_X + off_l;
+        let inset = overlay_inset(cfg);
+        let origin_l = inset + off_l;
         let value_right = origin_l + vertical_base_w(rows);
         let line_h = visible_rows(cfg);
 
         let mut cells: Vec<CellSig> = Vec::with_capacity(rows.len() * 2);
-        let mut y = PAD_Y + off_t;
+        let mut y = inset + off_t;
         for row in rows {
             // 行高用引擎墨迹行数（位图字体 8 行 / DWrite 16 行），
             // 间距为 0 时性能模式各行墨迹紧贴。

@@ -820,23 +820,27 @@ fn flush_config_writes() -> bool {
 /// order 属于布局专属（与 offset 同组），随布局文件共同保存/切换。
 ///
 /// 调用前 `cfg` 仍持有旧布局数据；调用后 `cfg.render_style = new` 且内存已换成
-/// 新布局的几何+偏移。此函数保证两个布局文件各自独立保留。
+/// 新布局的偏移和监控项顺序。窗口几何由 system.cfg 统一保存。
 pub fn switch_layout_in_place(cfg: &mut Config, old: RenderStyle, new: RenderStyle) {
     if old == new {
         return;
     }
     if let Some(d) = config_dir() {
-        // 1) 先把当前（旧）布局数据落盘。审查 411：失败即中止切换 ——
-        // 写失败仍继续会静默丢失旧布局的几何/偏移。
+        // 等待保存队列处理完先前写入，再读取目标布局。
         let old_layout = vec![(layout::file_for(old).to_owned(), layout::serialize(old, cfg))];
         let saved = queue_save(old_layout, false).is_some_and(|result| result.recv().unwrap_or(false));
         if !saved {
             probe::degrade("config_io: 旧布局保存失败，取消布局切换（旧布局数据未丢）");
             return;
         }
-        // 2) 载入新布局文件（不存在则保留当前几何，待首次保存时补齐）
-        if let Some(text) = read_if(&d, layout::file_for(new)) {
-            layout::parse(new, cfg, &text);
+        let new_file = layout::file_for(new);
+        match read_probe(&d, new_file) {
+            Ok(Some(text)) => layout::parse(new, cfg, &text),
+            Ok(None) => {}
+            Err(err) => {
+                probe::degrade(&format!("config_io: 读取 {new_file} 失败，取消布局切换：{err}"));
+                return;
+            }
         }
     }
     cfg.render_style = new;

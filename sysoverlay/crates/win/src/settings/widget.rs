@@ -474,7 +474,7 @@ pub fn paint_widget(
         );
     } else if let Some(dr) = w.kind.as_any().downcast_ref::<DiagRowWidget>() {
         let d = diag.map(|p| unsafe { &*p });
-        paint_diag_row(rt, gfx, dpi, theme, r, dr.id, dr.lang, body_px, d);
+        paint_diag_status(rt, gfx, theme, r, dr.id, dr.lang, small_px, d);
     }
 
     // 键盘焦点环（报告 §7.1：仅键盘导航时出现，鼠标用户看不到）。
@@ -1145,98 +1145,43 @@ const DIAG_CODE_PERM: u16 = 2;
 const DIAG_CODE_UNAVAIL: u16 = 3;
 const DIAG_CODE_TIMEOUT: u16 = 4;
 
-fn paint_diag_row(
+fn paint_diag_status(
     rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
     gfx: &mut Gfx,
-    dpi: u32,
     t: &Theme,
     r: RectF,
     id: SamplerId,
     lang: Lang,
-    body_px: f32,
+    px: f32,
     diag: Option<&SamplerDiag>,
 ) {
-    let sampler_id = id;
-
-    // 采样器名称
-    let name_key = match sampler_id {
-        SamplerId::Cpu => "DiagCpu",
-        SamplerId::Memory => "DiagMem",
-        SamplerId::Gpu => "DiagGpu",
-        SamplerId::Net => "DiagNet",
-        SamplerId::Power => "DiagPower",
-    };
-    let name = crate::i18n::t(lang, name_key);
-
-    // 状态：**该采样器**最近一条诊断记录（审查 444：d.last() 只看全局最新一条，
-    // 若最新一条属于别的采样器，本行既有故障会被误显示为 DiagOk）。
-    let (status_color, status_text) = if let Some(d) = diag {
-        match d.iter().filter(|e| e.sampler == sampler_id).last() {
-            Some(entry) => match entry.outcome {
-                SampleOutcome::Ok => (c(t, t.accent), crate::i18n::t(lang, "DiagOk")),
-                // 审查 445：Skipped 单独文案/次级色 —— 不再与正常态共用 "DiagOk"，
-                // 用户能看出「采样被有意跳过」而非「一切正常」。
-                SampleOutcome::Skipped => (c(t, t.secondary), "⏸"),
-                SampleOutcome::Transient | SampleOutcome::Fatal => {
-                    // 根据错误码推断原因（审查 446：具名常量）。
-                    let reason = match entry.code {
-                        DIAG_CODE_NO_DRIVER => "DiagNoDriver",
-                        DIAG_CODE_PERM => "DiagPerm",
-                        DIAG_CODE_UNAVAIL => "DiagUnavail",
-                        DIAG_CODE_TIMEOUT => "DiagTimeout",
-                        _ => "DiagFallback",
-                    };
-                    (c(t, t.accent), crate::i18n::t(lang, reason))
-                }
+    let latest = diag.and_then(|d| d.iter().filter(|e| e.sampler == id).last());
+    let (key, emphasis) = match latest {
+        Some(entry) => match entry.outcome {
+            SampleOutcome::Ok => ("DiagOk", false),
+            SampleOutcome::Skipped => ("DiagSkipped", false),
+            SampleOutcome::Transient | SampleOutcome::Fatal => {
+                let reason = match entry.code {
+                    DIAG_CODE_NO_DRIVER => "DiagNoDriver",
+                    DIAG_CODE_PERM => "DiagPerm",
+                    DIAG_CODE_UNAVAIL => "DiagUnavail",
+                    DIAG_CODE_TIMEOUT => "DiagTimeout",
+                    _ => "DiagFallback",
+                };
+                (reason, true)
             },
-            None => (c(t, t.secondary), crate::i18n::t(lang, "DiagOk")),
-        }
-    } else {
-        (c(t, t.secondary), "—")
+        },
+        None => ("DiagPending", false),
     };
-
-    let mid = (r.t + r.b) / 2.0;
-    let label_h = super::layout::s(dpi, super::layout::ROW_H) as f32;
-    let label_top = mid - label_h / 2.0;
-
-    // 状态圆点（审查 447：按 DPI 缩放 —— 原先 8px/80/72/300/88 是裸物理像素，
-    // 高 DPI 下状态点与文字明显偏小）。
-    let dot_r_px = s(dpi, 8) as f32;
-    let dot_gap = s(dpi, 12) as f32;
-    let reason_w = s(dpi, 212) as f32;
-    let name_r_w = s(dpi, 310) as f32;
-    let dot_r = RectF::new(
-        r.r - dot_gap - dot_r_px,
-        mid - dot_r_px / 2.0,
-        r.r - dot_gap,
-        mid + dot_r_px / 2.0,
-    );
-    gfx.fill_ellipse(rt, dot_r, status_color);
-
-    // 原因文字（右侧，在圆点左边）
-    let reason_r = RectF::new(r.r - reason_w - dot_gap * 2.0, label_top, r.r - dot_gap * 2.0 + s(dpi, 16) as f32, label_top + label_h);
     gfx.text(
         rt,
-        status_text,
-        caption_px(dpi),
-        400,
+        crate::i18n::t(lang, key),
+        px,
+        if emphasis { 600 } else { 400 },
         HAlign::Trailing,
-        reason_r,
-        status_color,
-        false,
-    );
-
-    // 采样器名称（左侧标签区；审查 447：按 DPI 缩放）
-    let name_r = RectF::new(r.l, label_top, r.r - name_r_w, label_top + label_h);
-    gfx.text(
-        rt,
-        name,
-        body_px,
-        400,
-        HAlign::Leading,
-        name_r,
-        c(t, t.label),
-        false,
+        r,
+        c(t, if emphasis { t.label } else { t.secondary }),
+        true,
     );
 }
 

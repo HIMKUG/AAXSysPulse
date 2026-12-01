@@ -379,8 +379,21 @@ fn vertical_value_cells_share_one_right_edge() {
     // 不再只依赖"用 measure 复算 layout 内部"的同源比较。
     let rows = build_rows(&snap, &cfg);
     let (off_l, _) = off_h_span(rows.as_slice());
-    let expected = PAD_X + off_l + vertical_base_w(rows.as_slice());
+    let expected = overlay_inset(&cfg) + off_l + vertical_base_w(rows.as_slice());
     assert_eq!(anchors[0], expected, "锚点必须等于结构推导的数值右缘");
+}
+
+#[test]
+fn overlay_layout_without_text_effects_starts_at_window_edges() {
+    let snap = demo_snap();
+    let mut cfg = demo_cfg();
+    cfg.text_outline = false;
+    cfg.text_shadow = false;
+    for renderer in [&StripRenderer as &dyn Renderer, &VerticalRenderer] {
+        let (w, h) = renderer.natural_size(&cfg);
+        let (_, _, cells) = renderer.layout(&snap, &cfg, w, h);
+        assert_eq!((cells[0].x, cells[0].y), (0, 0));
+    }
 }
 
 #[test]

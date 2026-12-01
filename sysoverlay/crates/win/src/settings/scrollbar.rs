@@ -20,9 +20,12 @@
 
 use windows::Win32::Foundation::POINT;
 
-use super::layout::{
-    s, SCROLLBAR_HIT_W, SCROLLBAR_INSET, SCROLLBAR_MIN_THUMB, SCROLLBAR_W, SCROLLBAR_W_HOT,
-};
+use super::layout::{s, CONTENT_PAD_X, ROW_H};
+
+const SCROLLBAR_INSET: i32 = 4;
+const SCROLLBAR_W: i32 = 12;
+const SCROLLBAR_W_HOT: i32 = 16;
+const SCROLLBAR_MIN_THUMB: i32 = 40;
 
 /// 滚动条几何（物理像素）。绘制与命中共用同一实例，杜绝漂移。
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +82,10 @@ impl SbGeom {
         (scroll_y / self.max_scroll).clamp(0.0, 1.0)
     }
 
+    pub fn offset_from_scroll(&self, scroll_y: i32) -> f32 {
+        self.offset_from_ratio(self.ratio_from_scroll(scroll_y as f32))
+    }
+
     /// 拇指在客户区坐标下的矩形（x 左、y 上、x 右、y 下）。
     ///
     /// `win_w` 用于把滚动条贴到右缘；`hot` = 悬停或拖拽中（拇指加宽并右对齐，
@@ -115,40 +122,38 @@ fn hit_left(g: &SbGeom, win_w: i32) -> f32 {
     (right - g.hit_w).min(right - g.w)
 }
 
-/// 构造几何。`content_h <= view_h` 时返回 `None`（内容不溢出 → 不显示滚动条）。
-pub fn geom(dpi: u32, _win_w: i32, win_h: i32, content_h: i32) -> Option<SbGeom> {
-    if content_h <= win_h {
+pub fn max_scroll(view_h: i32, content_h: i32) -> i32 {
+    (content_h - view_h).max(0)
+}
+
+/// 轨道位于标题栏下面，拇指和命中区始终在内容右侧留白内。
+pub fn geom(dpi: u32, win_w: i32, win_h: i32, content_h: i32) -> Option<SbGeom> {
+    let max_scroll = max_scroll(win_h, content_h);
+    let gutter = s(dpi, CONTENT_PAD_X);
+    let inset = s(dpi, SCROLLBAR_INSET);
+    let header = s(dpi, crate::titlebar::TB_H);
+    let track_top = header + inset;
+    let track_h = win_h - track_top - inset;
+    if max_scroll == 0 || track_h <= 1 || win_w < gutter {
         return None;
     }
-    let inset = s(dpi, SCROLLBAR_INSET) as f32;
-    let w = s(dpi, SCROLLBAR_W) as f32;
-    let hit_w = s(dpi, SCROLLBAR_HIT_W) as f32;
-    // 扩张宽度必须落在 [可见宽, 命中宽] 内：宽于命中带会让「看起来能点的地方」
-    // 实际点不中，窄于可见宽则无反馈意义。
-    let hot_w = (s(dpi, SCROLLBAR_W_HOT) as f32).clamp(w, hit_w.max(w));
-    let track_top = inset;
-    let track_h = (win_h as f32 - 2.0 * inset).max(1.0);
-    let max_scroll = (content_h - win_h) as f32;
-
-    // 拇指高 = 轨道高 × 视口占比，下限 MIN_THUMB，上限不超过轨道本身。
-    // 审查 192：极端内容高（win_h=0 / content_h 极大）时 track_h 压到 1、
-    // travel=0 —— ratio 恒 0、滚动卡死；给 track_h 下限保住可用性。
-    let track_h = track_h.max(s(dpi, SCROLLBAR_MIN_THUMB) as f32);
-    let raw = track_h * win_h.max(1) as f32 / content_h as f32;
-    let thumb_h = raw
-        .max(s(dpi, SCROLLBAR_MIN_THUMB) as f32)
-        .min(track_h);
+    let hit_w = (gutter - inset) as f32;
+    let hot_w = (s(dpi, SCROLLBAR_W_HOT) as f32).min(hit_w);
+    let w = (s(dpi, SCROLLBAR_W) as f32).min(hot_w);
+    let track_h = track_h as f32;
+    let raw = track_h * (win_h - header) as f32 / (content_h - header) as f32;
+    let thumb_h = raw.max(s(dpi, SCROLLBAR_MIN_THUMB) as f32).min(track_h - 1.0);
 
     Some(SbGeom {
-        track_top,
+        track_top: track_top as f32,
         track_h,
         w,
-        hit_w: hit_w.max(w),
+        hit_w,
         hot_w,
         thumb_h,
-        travel: (track_h - thumb_h).max(0.0),
-        max_scroll,
-        inset,
+        travel: track_h - thumb_h,
+        max_scroll: max_scroll as f32,
+        inset: inset as f32,
     })
 }
 
@@ -170,38 +175,30 @@ pub fn hit_test(g: &SbGeom, win_w: i32, pt: POINT, offset: f32) -> Option<SbHit>
     if (pt.x as f32) < left || (pt.x as f32) >= win_w as f32 {
         return None;
     }
-    // y：整条轨道（含内缩之外的一点点容错，避免贴边时点不中）。
     let y = pt.y as f32;
-    if y < g.track_top - 2.0 || y > g.track_top + g.track_h + 2.0 {
+    if y < g.track_top || y >= g.track_top + g.track_h {
         return None;
     }
     let top = g.thumb_top(offset);
     let bottom = top + g.thumb_h;
-    if y >= top && y <= bottom {
+    if y >= top && y < bottom {
         Some(SbHit::Thumb { grab: y - top })
     } else {
         Some(SbHit::Track)
     }
 }
 
-/// 拖拽中：由鼠标 y 与抓取偏移求新的拇指位移（贴手）。
-///
-/// **不夹持**——越界交给调用方走橡胶带，拖拽中夹持会让鼠标冲出轨道后
-/// 出现「拇指不动、内容不动」的断联感。
-pub fn offset_from_drag(g: &SbGeom, mouse_y: i32, grab: f32) -> f32 {
-    mouse_y as f32 - g.track_top - grab
+pub fn scroll_from_drag(g: &SbGeom, mouse_y: i32, grab: f32) -> i32 {
+    let offset = mouse_y as f32 - g.track_top - grab.min(g.thumb_h);
+    g.scroll_from_ratio(g.ratio_from_offset(offset)).round() as i32
 }
 
-/// 行步长（滚轮一格）＝ 一行高。与列表行高对齐 → 滚轮滚动有「逐行推进」的确定感。
-///
-/// 沿革：曾因「一次滚太多、灵敏度过高」被降到 1/4、再降到 1/16 —— 但那是
-/// 在滚轮会注入惯性（`scroll_vel`）的前提下：动量投射把 1/16 行放大约 15 倍，
-/// 等效落点恰好 ≈ 1 行。现在滚轮已改为「一格 = 一拍」的**离散步进**
-/// （不再注入惯性，落点即终点），若沿用 1/16 就要滚 16 格才走一行，
-/// 故直接取 1 行。刻意不写绝对像素 —— 步长随 `ROW_H` 与 DPI 联动，
-/// 写死数字必过时。
-pub fn wheel_step(dpi: u32) -> f32 {
-    s(dpi, super::layout::ROW_H) as f32
+/// 高精度滚轮会送出小于一格的事件，保留不足一个像素的余量。
+pub fn wheel_delta(dpi: u32, raw: i32, remainder: &mut i32) -> i32 {
+    const WHEEL_DELTA: i32 = 120;
+    let input = raw * s(dpi, ROW_H) + *remainder;
+    *remainder = input % WHEEL_DELTA;
+    input / WHEEL_DELTA
 }
 
 #[cfg(test)]
@@ -295,24 +292,40 @@ mod tests {
     fn thumb_never_shorter_than_minimum() {
         // 内容极长：raw 高度会很小，必须被 MIN_THUMB 兜住
         let g = geom(96, 800, 600, 600_000).unwrap();
-        assert!(g.thumb_h >= super::super::layout::SCROLLBAR_MIN_THUMB as f32 - 0.001);
+        assert!(g.thumb_h >= SCROLLBAR_MIN_THUMB as f32 - 0.001);
         assert!(g.travel >= 0.0);
     }
 
     #[test]
     fn drag_is_hand_locked() {
         let g = g();
-        // 用整数拇指顶缘起点（真实鼠标坐标恒为整数），保证往返无截断误差。
-        let top = g.thumb_top(g.offset_from_ratio(0.5)).round();
-        let grab = 10.0;
-        let off0 = top - g.track_top;
-        // 鼠标落在拇指内部：按下点 = 顶缘 + grab → 解出的位移必须回到 off0
-        let mouse_y = (top + grab) as i32;
-        assert!((offset_from_drag(&g, mouse_y, grab) - off0).abs() < 1e-4);
+        let top = g.thumb_top(g.offset_from_scroll(600));
+        let mouse_y = (top + 10.0).round() as i32;
+        let grab = mouse_y as f32 - top;
+        assert_eq!(scroll_from_drag(&g, mouse_y, grab), 600);
+        assert!(scroll_from_drag(&g, mouse_y + 30, grab) > 600);
+        assert_eq!(scroll_from_drag(&g, -20, grab), 0);
+        assert_eq!(scroll_from_drag(&g, 1000, grab), 1200);
+    }
 
-        // 再向下移 30px → 位移恰好 +30（贴手，无滞后无跳变）
-        assert!((offset_from_drag(&g, mouse_y + 30, grab) - off0 - 30.0).abs() < 1e-4);
-        // 方向：向下拖 → 位移增大（进而 scroll_y 增大 → 内容上移）
-        assert!(offset_from_drag(&g, mouse_y + 30, grab) > offset_from_drag(&g, mouse_y, grab));
+    #[test]
+    fn header_and_card_cannot_hit_scrollbar() {
+        for dpi in [96, 120, 144, 192] {
+            let g = geom(dpi, 1000, 800, 1600).unwrap();
+            let title = POINT { x: 999, y: s(dpi, crate::titlebar::TB_H) - 1 };
+            assert!(hit_test(&g, 1000, title, 0.0).is_none());
+            let card = POINT { x: 999 - s(dpi, CONTENT_PAD_X), y: 200 };
+            assert!(hit_test(&g, 1000, card, 0.0).is_none());
+        }
+    }
+
+    #[test]
+    fn high_resolution_wheel_accumulates_one_full_step() {
+        for direction in [-1, 1] {
+            let mut remainder = 0;
+            let distance: i32 = (0..120).map(|_| wheel_delta(96, direction, &mut remainder)).sum();
+            assert_eq!(distance, ROW_H * direction);
+            assert_eq!(remainder, 0);
+        }
     }
 }
